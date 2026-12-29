@@ -983,6 +983,10 @@ void arcturus_engine_queue_set_deferred(arcturus_engine_queue* q, int on) {
     if (!on) q->deferrer.reset();
 }
 
+void arcturus_engine_queue_set_timestamps(arcturus_engine_queue* q, int on) {
+    q->queue->setTimestamps(on != 0);
+}
+
 arcturus_engine_cb* arcturus_engine_cb_new(arcturus_engine_queue* q) {
     auto* r = new arcturus_engine_cb;
     r->cb = q->queue->commandBuffer();
@@ -1034,6 +1038,20 @@ int arcturus_engine_cb_blit(arcturus_engine_cb* cb, arcturus_engine_texture* fro
                          arcturus_engine_texture* to, unsigned toLevel, unsigned dx, unsigned dy, unsigned dw, unsigned dh, int linear) {
     syncAll(cb);
     if (!cb->cb->blit(*from->texture, fromLevel, render::BlitRect{sx, sy, sw, sh}, *to->texture, toLevel, render::BlitRect{dx, dy, dw, dh}, linear != 0)) {
+        failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
+        return -1;
+    }
+    cb->cb->keepAlive(from->texture);
+    cb->cb->keepAlive(to->texture);
+    return 0;
+}
+
+int arcturus_engine_cb_blit_aspect(arcturus_engine_cb* cb, arcturus_engine_texture* from, unsigned fromLevel, unsigned sx, unsigned sy, unsigned sw, unsigned sh,
+                                   arcturus_engine_texture* to, unsigned toLevel, unsigned dx, unsigned dy, unsigned dw, unsigned dh, int linear, unsigned aspect) {
+    syncAll(cb);
+    render::Options o;
+    o.blitAspect = uint8_t(aspect);
+    if (!cb->cb->blit(*from->texture, fromLevel, render::BlitRect{sx, sy, sw, sh}, *to->texture, toLevel, render::BlitRect{dx, dy, dw, dh}, linear != 0, o)) {
         failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
         return -1;
     }
@@ -1125,6 +1143,11 @@ void arcturus_engine_cb_set_gmem_binning(arcturus_engine_cb* cb, int on) {
 void arcturus_engine_cb_set_null_fs_textures(arcturus_engine_cb* cb, int on) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setNullFsTextures(on != 0); });
     cb->cb->setNullFsTextures(on != 0);
+}
+
+void arcturus_engine_cb_set_zero_missing_ubos(arcturus_engine_cb* cb, int on) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setZeroMissingUbos(on != 0); });
+    cb->cb->setZeroMissingUbos(on != 0);
 }
 
 void arcturus_engine_cb_set_profile_draws(arcturus_engine_cb* cb, int on) {
@@ -1222,7 +1245,7 @@ namespace {
 // the GPU is done with it
 int dispatchWith(arcturus_engine_cb* cb, arcturus_engine_kernel* k, arcturus_engine_buffer* const* buffers, const uint64_t* offsets, unsigned count,
                  arcturus_engine_texture* const* textures, unsigned textureCount, arcturus_engine_sampler* const* samplers, unsigned samplerCount,
-                 const std::function<bool(const Bindings&)>& dispatch) {
+                 const std::function<bool(Bindings&)>& dispatch) {
     Bindings b;
     b.buffers.resize(count);
     for (unsigned i = 0; i < count; i++) {
@@ -1277,6 +1300,10 @@ int dispatchWith(arcturus_engine_cb* cb, arcturus_engine_kernel* k, arcturus_eng
             b.threadgroupBases[9 + 2 * i] = uint32_t(address >> 32);
         }
     }
+    if (k->kernel->hasGridConstants) {
+        b.threadgroupBasesUbo = k->kernel->threadgroupBasesUbo;
+        if (b.threadgroupBases.size() < 30) b.threadgroupBases.resize(30, 0u);
+    }
     if (!dispatch(b)) {
         failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
         return -1;
@@ -1303,8 +1330,67 @@ int arcturus_engine_cb_dispatch2(arcturus_engine_cb* cb, arcturus_engine_kernel*
                               arcturus_engine_sampler* const* samplers, unsigned samplerCount) {
     syncAll(cb);
     const uint32_t g[3] = {groups[0], groups[1], groups[2]}, t[3] = {threads[0], threads[1], threads[2]};
-    return dispatchWith(cb, k, buffers, offsets, count, textures, textureCount, samplers, samplerCount,
-                        [&](const Bindings& b) { return cb->cb->dispatch(k->kernel->kernel, g, t, b); });
+    return dispatchWith(cb, k, buffers, offsets, count, textures, textureCount, samplers, samplerCount, [&](Bindings& b) {
+        if (k->kernel->hasGridConstants) {
+            for (int a = 0; a < 3; a++) {
+                b.threadgroupBases[24 + a] = g[a] * t[a];
+                b.threadgroupBases[27 + a] = 0;
+            }
+        }
+        return cb->cb->dispatch(k->kernel->kernel, g, t, b);
+    });
+}
+
+int arcturus_engine_cb_dispatch_threads(arcturus_engine_cb* cb, arcturus_engine_kernel* k, const unsigned threads[3], const unsigned groupSize[3],
+                                     arcturus_engine_buffer* const* buffers, const uint64_t* offsets, unsigned count,
+                                     arcturus_engine_texture* const* textures, unsigned textureCount,
+                                     arcturus_engine_sampler* const* samplers, unsigned samplerCount) {
+    syncAll(cb);
+    if (threads[0] == 0 || threads[1] == 0 || threads[2] == 0) {
+        return 0;   // Metal spec: a zero-thread grid is a valid no-op
+    }
+    if (groupSize[0] == 0 || groupSize[1] == 0 || groupSize[2] == 0) {
+        failed("threadsPerThreadgroup has a zero dimension");
+        cb->cb->refuseWork("threadsPerThreadgroup has a zero dimension");
+        return -1;
+    }
+    struct AxisChunk {
+        uint32_t groups, local, baseGroup, baseThread;
+    };
+    AxisChunk chunks[3][2];
+    int nchunks[3] = {0, 0, 0};
+    uint32_t totalGroups[3];
+    for (int a = 0; a < 3; a++) {
+        const uint32_t full = threads[a] / groupSize[a];
+        const uint32_t rem = threads[a] % groupSize[a];
+        totalGroups[a] = full + (rem != 0 ? 1u : 0u);
+        if (full != 0) chunks[a][nchunks[a]++] = AxisChunk{full, groupSize[a], 0u, 0u};
+        if (rem != 0) chunks[a][nchunks[a]++] = AxisChunk{1u, rem, full, full * groupSize[a]};
+    }
+    return dispatchWith(cb, k, buffers, offsets, count, textures, textureCount, samplers, samplerCount, [&](Bindings& b) {
+        for (int a = 0; a < 3; a++) b.totalGroups[a] = totalGroups[a];
+        if (k->kernel->hasGridConstants) {
+            for (int a = 0; a < 3; a++) b.threadgroupBases[24 + a] = threads[a];
+        }
+        for (int iz = 0; iz < nchunks[2]; iz++) {
+            for (int iy = 0; iy < nchunks[1]; iy++) {
+                for (int ix = 0; ix < nchunks[0]; ix++) {
+                    const uint32_t subGroups[3] = {chunks[0][ix].groups, chunks[1][iy].groups, chunks[2][iz].groups};
+                    const uint32_t subLocal[3] = {chunks[0][ix].local, chunks[1][iy].local, chunks[2][iz].local};
+                    b.baseGroup[0] = chunks[0][ix].baseGroup;
+                    b.baseGroup[1] = chunks[1][iy].baseGroup;
+                    b.baseGroup[2] = chunks[2][iz].baseGroup;
+                    if (k->kernel->hasGridConstants) {
+                        b.threadgroupBases[27] = chunks[0][ix].baseThread;
+                        b.threadgroupBases[28] = chunks[1][iy].baseThread;
+                        b.threadgroupBases[29] = chunks[2][iz].baseThread;
+                    }
+                    if (!cb->cb->dispatch(k->kernel->kernel, subGroups, subLocal, b)) return false;
+                }
+            }
+        }
+        return true;
+    });
 }
 
 int arcturus_engine_cb_dispatch_indirect(arcturus_engine_cb* cb, arcturus_engine_kernel* k, arcturus_engine_buffer* args, uint64_t argsOffset, const unsigned threads[3],
@@ -1314,7 +1400,7 @@ int arcturus_engine_cb_dispatch_indirect(arcturus_engine_cb* cb, arcturus_engine
     syncAll(cb);
     const uint32_t t[3] = {threads[0], threads[1], threads[2]};
     const int r = dispatchWith(cb, k, buffers, offsets, count, textures, textureCount, samplers, samplerCount,
-                               [&](const Bindings& b) { return cb->cb->dispatchIndirect(k->kernel->kernel, *args->buffer, argsOffset, t, b); });
+                               [&](Bindings& b) { return cb->cb->dispatchIndirect(k->kernel->kernel, *args->buffer, argsOffset, t, b); });
     if (r == 0) cb->cb->keep(args->buffer);   // the GPU reads the counts out of it as it runs
     return r;
 }
@@ -1767,6 +1853,10 @@ int drawCommon(arcturus_engine_cb* cb, arcturus_engine_program* p, const struct 
         target = rp.depth;
         targetLevel = rp.depthLevel;
     }
+    if (target == nullptr) {
+        target = rp.stencil;
+        targetLevel = 0;
+    }
     Draw d;
     d.primitive = Primitive(primitive);
     d.vertexStart = vertexStart;
@@ -1795,6 +1885,7 @@ int drawCommon(arcturus_engine_cb* cb, arcturus_engine_program* p, const struct 
         if (pass->depth_state_set) d.depth = DepthState{pass->depth_compare, pass->depth_write != 0};
         d.cullMode = pass->cull_mode;
         d.winding = pass->winding;
+        d.depthClamp = pass->depth_clamp != 0;
         if (pass->stencil_state_set) {
             auto face = [](const arcturus_engine_render_pass::arcturus_engine_stencil_face& f) {
                 return StencilFace{f.compare, f.stencil_fail, f.depth_fail, f.pass, f.read_mask, f.write_mask};
@@ -1995,6 +2086,11 @@ void arcturus_engine_cb_fail(arcturus_engine_cb* cb, const char* why) {
     cb->cb->refuse(why != nullptr ? why : "refused");
 }
 
+void arcturus_engine_cb_enqueue(arcturus_engine_cb* cb) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb] { cb->cb->enqueue(); });
+    cb->cb->enqueue();
+}
+
 void arcturus_engine_cb_commit(arcturus_engine_cb* cb, void (*callback)(arcturus_engine_cb*, void*), void* context) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, callback, context] { arcturus_engine_cb_commit(cb, callback, context); });
     if (callback != nullptr) {
@@ -2033,6 +2129,12 @@ const char* arcturus_engine_cb_error(arcturus_engine_cb* cb) {
 int64_t arcturus_engine_cb_gpu_nanoseconds(arcturus_engine_cb* cb) {
     syncOne(cb);
     return cb->cb->gpuNanoseconds();
+}
+
+void arcturus_engine_cb_gpu_ticks(arcturus_engine_cb* cb, uint64_t* startTicks, uint64_t* endTicks) {
+    syncOne(cb);
+    if (startTicks != nullptr) *startTicks = cb->cb->gpuStartTicks();
+    if (endTicks != nullptr) *endTicks = cb->cb->gpuEndTicks();
 }
 
 }  // extern "C"

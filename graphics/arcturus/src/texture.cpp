@@ -58,9 +58,11 @@ constexpr FormatInfo kFormats[] = {
     {PixelFormat::kRGBA16Uint, FMT6_16_16_16_16_UINT, 8, WZYX, true, false, kElemUint, "RGBA16Uint"},
     {PixelFormat::kRGBA16Sint, FMT6_16_16_16_16_SINT, 8, WZYX, true, false, kElemInt, "RGBA16Sint"},
     {PixelFormat::kRGBA32Sint, FMT6_32_32_32_32_SINT, 16, WZYX, true, false, kElemInt, "RGBA32Sint"},
-    // the two packed 16-bit formats: Metal names their channels from the low bits up, as Gallium does, so they are
-    // Gallium's B5G6R5_UNORM and B5G5R5A1_UNORM, both WXYZ to the TP and the RB (fd6_format_table.c:108, 111)
+    // the packed 16-bit formats: Metal names their channels from the low bits up, as Gallium does (fd6_format_table.c:108-119, 405-437).
+    // A1B5G5R5 linear uses FMT6_1_5_5_5_UNORM + WXYZ for sampling (TP) and FMT6_5_5_5_1_UNORM + XYZW for render targets / 2D dest (RB).
     {PixelFormat::kB5G6R5Unorm, FMT6_5_6_5_UNORM, 2, WXYZ, false, false, kElemFloat, "B5G6R5Unorm"},
+    {PixelFormat::kA1BGR5Unorm, FMT6_1_5_5_5_UNORM, 2, WXYZ, true, false, kElemFloat, "A1BGR5Unorm", false, false, false, 1, 1, FMT6_5_5_5_1_UNORM, 0, false, true, XYZW},
+    {PixelFormat::kABGR4Unorm, FMT6_4_4_4_4_UNORM, 2, XYZW, true, false, kElemFloat, "ABGR4Unorm"},
     {PixelFormat::kBGR5A1Unorm, FMT6_5_5_5_1_UNORM, 2, WXYZ, true, false, kElemFloat, "BGR5A1Unorm"},
     {PixelFormat::kR16Float, FMT6_16_FLOAT, 2, WZYX, false, false, kElemFloat, "R16Float"},
     {PixelFormat::kR16Unorm, FMT6_16_UNORM, 2, WZYX, false, false, kElemFloat, "R16Unorm"},
@@ -86,6 +88,7 @@ constexpr FormatInfo kFormats[] = {
     {PixelFormat::kBGR10_XR, FMT6_8_8_8_8_UNORM, 4, WXYZ, false, false, kElemFloat, "BGR10_XR"},
     {PixelFormat::kBGR10_XR_sRGB, FMT6_8_8_8_8_UNORM, 4, WXYZ, false, true, kElemFloat, "BGR10_XR_sRGB"},
     {PixelFormat::kRG11B10Float, FMT6_11_11_10_FLOAT, 4, WZYX, false, false, kElemFloat, "RG11B10Float"},
+    {PixelFormat::kRGB9E5Float, FMT6_9_9_9_E5_FLOAT, 4, WZYX, false, false, kElemFloat, "RGB9E5Float", false, false, false, 1, 1, FMT6_NONE, 0, true},
     {PixelFormat::kRGB10A2Unorm, FMT6_10_10_10_2_UNORM, 4, WZYX, true, false, kElemFloat, "RGB10A2Unorm", false, false, false, 1, 1, FMT6_10_10_10_2_UNORM_DEST},
     {PixelFormat::kBGR10A2Unorm, FMT6_10_10_10_2_UNORM, 4, WXYZ, true, false, kElemFloat, "BGR10A2Unorm", false, false, false, 1, 1, FMT6_10_10_10_2_UNORM_DEST},
     {PixelFormat::kRGBA32Uint, FMT6_32_32_32_32_UINT, 16, WZYX, true, false, kElemUint, "RGBA32Uint"},
@@ -93,6 +96,8 @@ constexpr FormatInfo kFormats[] = {
     // Z32_FLOAT is FMT6_32_FLOAT to the TP and the 2D engine (fd6_format_table.c:330 VT(Z32_FLOAT, 32_FLOAT, WZYX)) and
     // DEPTH6_32 to the RB (fd6_pipe2depth)
     {PixelFormat::kDepth32Float, FMT6_32_FLOAT, 4, WZYX, false, false, kElemFloat, "Depth32Float", true},
+    // standalone Stencil8: TILE6_3 S8 plane (FMT6_8_UINT), 1 byte per sample, render-target and shader-read
+    {PixelFormat::kStencil8, FMT6_8_UINT, 1, WZYX, false, false, kElemUint, "Stencil8", false, true},
     // the S8 plane read as its own image (fdl6_view_init over a stencil layout): FMT6_8_UINT, tiled as the plane is laid
     // out (TILE6_3, its rows to 32, its pitch to 128) -- "depth" here for the tiling, which a stencil view shares
     {PixelFormat::kX32Stencil8, FMT6_8_UINT, 1, WZYX, false, false, kElemUint, "X32_Stencil8", true},
@@ -278,6 +283,9 @@ uint64_t textureBytes(const FormatInfo& format, uint32_t width, uint32_t height,
         const TextureLevel last = depthLevel(format, width, height, levels - 1);
         return last.offset + depthBytes(format, last.width, last.height);
     }
+    if (format.stencil && !format.depth) {
+        return s8Bytes(width, height);
+    }
     if (format.stencil) {
         return depthBytes(format, width, height) + s8Bytes(width, height);
     }
@@ -374,8 +382,10 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
                         " (down to 1 x 1, and MIPLVLS holds 16)");
         return false;
     }
-    if (info->blockW > 1 && desc.usage != kTextureUsageRead) {
-        refuse(why, std::string("a ") + info->name + " texture with usage " + n(desc.usage) + ": a compressed format is sampled alone (1), not stored or drawn into");
+    if ((info->blockW > 1 || info->sampledOnly) && desc.usage != kTextureUsageRead) {
+        refuse(why, std::string("a ") + info->name + " texture with usage " + n(desc.usage) +
+                        (info->blockW > 1 ? ": a compressed format is sampled alone (1), not stored or drawn into"
+                                          : ": this format is sampled alone (1), not stored or drawn into"));
         return false;
     }
     if (info->depth && desc.mipLevels != 1 && desc.samples != 1) {
@@ -390,31 +400,36 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
                         ": a depth texture is tiled (TILE6_3) and is served as a render target (4), sampled too (5), not stored");
         return false;
     }
+    if (info->stencil && !info->depth) {
+        if (desc.mipLevels != 1) {
+            refuse(why, std::string("a ") + info->name + " texture of " + n(desc.mipLevels) + " mip levels: one level is served");
+            return false;
+        }
+        if ((desc.usage & ~kTextureUsageRead) != kTextureUsageRenderTarget) {
+            refuse(why, std::string("a ") + info->name + " texture with usage " + n(desc.usage) +
+                            ": a stencil texture is tiled (TILE6_3) and is served as a render target (4), sampled too (5), not stored");
+            return false;
+        }
+    }
     // (shader read is taken beside render target -- sokol asks for both on every attachment; a shader sampling one as a
     // 2D texture is refused at its draw by the type, a texture2d_ms read is served as such)
-    // (a stencil plane is served multisampled beside its depth -- Depth32Float_Stencil8, as VectorKit's maps ask for it to
-    // fill their polygons -- not alone)
-    if (multisample && ((info->stencil && !info->depth) || info->blockW > 1 || desc.mipLevels != 1 ||
+    if (multisample && (info->blockW > 1 || desc.mipLevels != 1 ||
                         (desc.usage & ~kTextureUsageRead) != kTextureUsageRenderTarget)) {
         refuse(why, std::string("a multisample ") + info->name + " texture of " + n(desc.mipLevels) + " levels with usage " + n(desc.usage) +
-                        ": one level of an uncompressed colour format, Depth32Float or Depth32Float_Stencil8, a render target (4) alone, is served");
+                        ": one level of an uncompressed colour format, Depth32Float, Stencil8 or Depth32Float_Stencil8, a render target (4) alone, is served");
         return false;
     }
     // (a slice texture is sampled or stored by a kernel, and may be drawn into a slice at a time: the slices are 2D layouts
     // like any target, and a kernel's store reaches slice z through the storage view's ARRAY_PITCH -- a 1D array's
-    // through its rows, storageDescriptor says why. A cube is not stored: a kernel addressing one is refused at its
-    // dispatch, so its usage stays what is served)
-    const uint32_t sliceUsage = desc.type == TextureType::kCube || desc.type == TextureType::kCubeArray
-                                    ? kTextureUsageRead | kTextureUsageRenderTarget
-                                                               : kTextureUsageRead | kTextureUsageWrite | kTextureUsageRenderTarget;
+    // through its rows, storageDescriptor says why. A cube's six faces are stored as a 2D array through the same view.)
+    const uint32_t sliceUsage = kTextureUsageRead | kTextureUsageWrite | kTextureUsageRenderTarget;
     // (a depth 2D array -- a shadow map's cascades -- is each layer a tiled depth plane, drawn into and sampled: one level,
     // no stencil plane; what the depth check above already asked of its usage)
     const bool depthArray = info->depth && !info->stencil && desc.type == TextureType::k2DArray && desc.mipLevels == 1 && desc.samples == 1;
-    if (slices && !depthArray && (info->depth || info->twoPlane || info->blockW > 1 || (desc.usage & (kTextureUsageRead | kTextureUsageWrite)) == 0 ||
+    if (slices && !depthArray && (info->depth || info->stencil || info->twoPlane || info->blockW > 1 || (desc.usage & (kTextureUsageRead | kTextureUsageWrite)) == 0 ||
                    (desc.usage & ~sliceUsage) != 0)) {
         refuse(why, std::string("a ") + (desc.type == TextureType::k3D ? "3D " : desc.type == TextureType::kCube ? "cube " : "2D array ") + info->name + " texture with usage " + n(desc.usage) +
-                        ": one of an uncompressed colour format, sampled (1)" + (desc.type == TextureType::kCube ? "" : " or stored by a kernel (2)") +
-                        ", and drawn into a slice at a time too (4), is served");
+                        ": one of an uncompressed colour format, sampled (1) or stored by a kernel (2), and drawn into a slice at a time too (4), is served");
         return false;
     }
     const uint32_t memoryWidth = desc.width * desc.samples;   // the width of its memory: a multisample texture's samples side by side
@@ -423,7 +438,10 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
                            : desc.mipLevels > 1 ? textureBytes(*info, desc.width, desc.height, desc.mipLevels)
                                                 : (uint64_t(blocksDown(*info, desc.height)) * pitch + 4095) / 4096 * 4096;
     uint64_t bytes = slices ? layer * desc.depth : textureBytes(*info, memoryWidth, desc.height, desc.mipLevels);
-    if (info->depth && desc.samples > 1) {
+    if (info->stencil && !info->depth) {
+        pitch = desc.samples > 1 ? s8MsaaPitch(desc.width, desc.samples) : s8Pitch(desc.width);
+        bytes = desc.samples > 1 ? s8MsaaBytes(desc.width, desc.height, desc.samples) : s8Bytes(desc.width, desc.height);
+    } else if (info->depth && desc.samples > 1) {
         // a multisample depth layout is fdl6's tiled one at cpp 4 * samples: the pitch aligned to 64 such texels
         // (fdl6_tile_alignment's pitchalign = log2(cpp)), its rows counted to 16, the layer 4096-aligned; the S8 plane, if
         // it has one, after it (depthMsaaBytes, s8MsaaBytes)
@@ -586,6 +604,7 @@ uint64_t Texture::depthPlaneBytes() const {
 }
 uint64_t Texture::stencilOffset() const {
     if (!info_->stencil) return 0;
+    if (!info_->depth) return 0;
     if (desc_.samples > 1) return depthPlaneBytes();
     if (desc_.mipLevels <= 1) return depthPlaneBytes();
     // past every depth level (textureBytes' order)
@@ -607,7 +626,18 @@ TextureLevel Texture::level(uint32_t l) const {
     // viewport, of the application's attachment level: answered as the last, not walked to, which for 0xffffffff never ended)
     l = std::min(l, desc_.mipLevels - 1);
     if (info_->depth) return depthLevel(*info_, desc_.width, desc_.height, l);
-    return textureLevel(*info_, desc_.width, desc_.height, desc_.mipLevels, l);
+    const uint64_t align = 64ull * info_->bytesPerPixel;
+    uint64_t offset = 0;
+    TextureLevel out{};
+    for (uint32_t i = 0; i <= l; i++) {
+        const uint64_t pitch = (std::max<uint64_t>(1, pitch_ >> i) + align - 1) / align * align;
+        const uint32_t h = std::max<uint32_t>(1, desc_.height >> i);
+        const uint64_t down = blocksDown(*info_, h);
+        const uint64_t rows = i == desc_.mipLevels - 1 ? (down + 3) / 4 * 4 : down;
+        out = TextureLevel{offset, pitch, std::max<uint32_t>(1, desc_.width >> i), h};
+        offset += rows * pitch;
+    }
+    return out;
 }
 
 uint64_t pvrtcBytes(uint32_t w, uint32_t h, uint32_t bpp) {
@@ -740,7 +770,7 @@ bool Texture::replace(uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32
     if (desc_.samples != 1) {
         return refuse(why, "a multisample texture's samples are the GPU's alone: resolve it into a texture of one sample first (Metal refuses this too)");
     }
-    if (info_->depth) {
+    if (info_->depth || info_->stencil) {
         return refuse(why, std::string("a ") + info_->name + " texture is tiled (TILE6_3): its bytes are not rows the CPU can address");
     }
     if (info_->twoPlane) {
@@ -770,7 +800,7 @@ bool Texture::read(uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t 
     if (desc_.samples != 1) {
         return refuse(why, "a multisample texture's samples are the GPU's alone: resolve it into a texture of one sample first (Metal refuses this too)");
     }
-    if (info_->depth) {
+    if (info_->depth || info_->stencil) {
         return refuse(why, std::string("a ") + info_->name + " texture is tiled (TILE6_3): its bytes are not rows the CPU can address");
     }
     if (info_->twoPlane) {
@@ -873,7 +903,7 @@ bool Texture::readSlices(uint32_t level, uint32_t x, uint32_t y, uint32_t z, uin
     return true;
 }
 
-a6xx::TexConst Texture::sampledDescriptor() const {
+a6xx::TexConst Texture::sampledDescriptor(bool cubeAsArray) const {
     // PITCHALIGN = log2(pitch alignment / 64) = log2(cpp) for the pitch texturePitch chose (fd6_layout.c:194-201, fd6_view.c:244);
     // a surface's rows carry the alignment their pitch has, wrapSurface worked it out
     a6xx::TexConst d = texture2d(gpuAddress(), desc_.width, desc_.height, uint32_t(pitch_), pitchAlign_ != ~0u ? pitchAlign_ : log2u(info_->bytesPerPixel),
@@ -889,10 +919,11 @@ a6xx::TexConst Texture::sampledDescriptor() const {
         d.dword[5] = (d.dword[5] & ~A6XX_TEX_CONST_5_DEPTH__MASK) | A6XX_TEX_CONST_5_DEPTH(desc_.depth);
     }
     if (desc_.type == TextureType::kCube || desc_.type == TextureType::kCubeArray) {
-        // a cube view (fd6_view.c:178-182, 247-249): TYPE CUBE, DEPTH the layers over 6 (the cubes), ARRAY_PITCH one face
-        d.dword[2] = (d.dword[2] & ~A6XX_TEX_CONST_2_TYPE__MASK) | A6XX_TEX_CONST_2_TYPE(A6XX_TEX_CUBE);
+        // a cube view (fd6_view.c:178-182, 247-249): TYPE CUBE, DEPTH the layers over 6 (the cubes), ARRAY_PITCH one face;
+        // for integer texel fetches (cubeAsArray / isaml.a), expose the 6*N faces as a 2D array instead
+        d.dword[2] = (d.dword[2] & ~A6XX_TEX_CONST_2_TYPE__MASK) | A6XX_TEX_CONST_2_TYPE(cubeAsArray ? A6XX_TEX_2D : A6XX_TEX_CUBE);
         d.dword[3] = A6XX_TEX_CONST_3_ARRAY_PITCH(uint32_t(sliceBytes()));
-        d.dword[5] = (d.dword[5] & ~A6XX_TEX_CONST_5_DEPTH__MASK) | A6XX_TEX_CONST_5_DEPTH(desc_.depth / 6);
+        d.dword[5] = (d.dword[5] & ~A6XX_TEX_CONST_5_DEPTH__MASK) | A6XX_TEX_CONST_5_DEPTH(cubeAsArray ? desc_.depth : desc_.depth / 6);
     }
     if (desc_.type == TextureType::k2DArray || desc_.type == TextureType::k1DArray) {
         // an array view (fd6_view.c:172-177, 247-249): TYPE 2D (1D for a 1D array), DEPTH the layers, ARRAY_PITCH one layer
@@ -921,13 +952,15 @@ a6xx::TexConst Texture::sampledDescriptor() const {
         d.dword[10] |= A6XX_TEX_CONST_10_FLAG_BUFFER_PITCH(ubwcPitch_) | A6XX_TEX_CONST_10_FLAG_BUFFER_LOGW(ubwcLogW_) |
                        A6XX_TEX_CONST_10_FLAG_BUFFER_LOGH(ubwcLogH_);
     }
-    if (info_->depth) {
-        // the depth plane as the TP reads it (fdl6_view_init over a depth layout): TILE6_3, and TILE_ALL since every level
-        // of a depth layout is tiled (fd6_layout.c:157-164 "Linear D/S is not supported by HW"); FMT6_32_FLOAT, the depth
-        // in the first component, as fd6_format_texture gives Z32_FLOAT. Its pitch is the layout's (PITCHALIGN log2(cpp)
-        // for cpp 4, fdl6_tile_alignment)
+    if (info_->depth || info_->stencil) {
+        // the depth/stencil plane as the TP reads it (fdl6_view_init over a depth/stencil layout): TILE6_3, and TILE_ALL since every level
+        // of a depth/stencil layout is tiled (fd6_layout.c:157-164 "Linear D/S is not supported by HW")
         d.dword[0] = (d.dword[0] & ~(A6XX_TEX_CONST_0_TILE_MODE__MASK | A6XX_TEX_CONST_0_MIPLVLS__MASK)) | A6XX_TEX_CONST_0_TILE_MODE(TILE6_3);   // level 0 alone (depthLevel)
         d.dword[3] |= A6XX_TEX_CONST_3_TILE_ALL;
+        if (info_->stencil && !info_->depth) {
+            const uint32_t pa = desc_.samples > 1 ? 2u : 1u;
+            d.dword[2] = (d.dword[2] & ~A6XX_TEX_CONST_2_PITCHALIGN__MASK) | A6XX_TEX_CONST_2_PITCHALIGN(pa);
+        }
     }
     if (info_->twoPlane) {
         // the second plane as fdl6_view_init gives it (fd6_view.c:255-289): its pitch over MIN_LOD_CLAMP's dword and its
@@ -988,7 +1021,7 @@ std::shared_ptr<Texture> Texture::swizzled(const std::shared_ptr<Texture>& textu
 
 a6xx::TexConst Texture::storageDescriptor() const {
     a6xx::TexConst d = image2d(gpuAddress(), desc_.width, desc_.height, uint32_t(pitch_), info_->fmt6, info_->swap, info_->hasAlpha, info_->srgb);
-    if (desc_.type == TextureType::k2DArray || desc_.type == TextureType::k3D || desc_.type == TextureType::kCube) {
+    if (desc_.type == TextureType::k2DArray || desc_.type == TextureType::k3D || desc_.type == TextureType::kCube || desc_.type == TextureType::kCubeArray) {
         // fdl6_view_init's storage view (fd6_view.c:172-182, 390-395): ir3 addresses every layered image as 3D (stib.3d,
         // the layer as z), so what tells the TP where layer z lies is ARRAY_PITCH, and DEPTH bounds it. A cube is stored
         // as the 2D array of its six faces (fdl6_tex_type with storage); a 3D view keeps TYPE 3D and MIN_LAYERSZ as the
@@ -1034,8 +1067,9 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
                         ": a 2D texture of one of the served colour formats is what a surface takes");
         return nullptr;
     }
-    if (info->depth) {
-        refuse(why, std::string("a ") + info->name + " texture over an IOSurface: a depth texture is tiled, a surface's rows are linear");
+    if (info->depth || info->stencil) {
+        refuse(why, std::string("a ") + info->name + " texture over an IOSurface: a " + (info->depth ? "depth" : "stencil") +
+                        " texture is tiled, a surface's rows are linear");
         return nullptr;
     }
     if (info->blockW > 1) {
@@ -1312,7 +1346,7 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
     }
     // another format reads the same bytes otherwise: the same size a pixel and a plain colour layout on both sides, as
     // Metal's own rule for views has it (a depth or two-plane layout is not rows of pixels a second format could name)
-    if (info == nullptr || (format != p.format() && (info->depth || info->twoPlane || info->blockW > 1 || p.info().depth || p.info().twoPlane ||
+    if (info == nullptr || (format != p.format() && (info->depth || info->stencil || info->twoPlane || info->blockW > 1 || p.info().depth || p.info().stencil || p.info().twoPlane ||
                                                       p.info().blockW > 1 || info->bytesPerPixel != p.info().bytesPerPixel))) {
         refuse(why, asked + ": a view reads the texture's own format, or another uncompressed colour format of as many bytes a pixel");
         return nullptr;
@@ -1337,10 +1371,16 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
     TextureDesc d = p.desc_;
     d.format = format;
     d.type = type;
-    // every level from 0, the slices all there, the type the parent's: the same layout, its first LEVELS levels
-    if (type == p.type() && baseLevel == 0 && baseSlice == 0 && slices == parentSlices) {
+    // every level from 0 (or any linear colour mip sub-range baseLevel..+levels-1), the slices all there, the type the parent's:
+    // because align = 64 * cpp is a power of two, shifting base to level(baseLevel) preserves every deeper level's pitch and offset identically
+    if (type == p.type() && (baseLevel == 0 || !p.info().depth) && baseSlice == 0 && slices == parentSlices) {
+        const TextureLevel L = p.level(baseLevel);
+        d.width = L.width;
+        d.height = L.height;
         d.mipLevels = levels;
-        std::shared_ptr<Texture> t = adopt(new Texture(p.buffer_, d, info, p.pitch_, p.offset_, p.pitchAlign_));
+        const uint64_t pitch = baseLevel == 0 ? p.pitch_ : L.pitch;
+        const uint32_t pitchAlign = baseLevel == 0 ? p.pitchAlign_ : ~0u;
+        std::shared_ptr<Texture> t = adopt(new Texture(p.buffer_, d, info, pitch, p.offset_ + L.offset, pitchAlign));
         t->layerPitch_ = p.layerPitch_ != 0 ? p.layerPitch_ : (layered ? p.sliceBytes() : 0);
         return t;
     }
@@ -1396,7 +1436,7 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
     // -- every level of the run, or one level of it, whose rows and pitch are that level's; either way a layer apart as
     // the parent's are (sliceBytes holds every level of a layer)
     const bool square = p.width() == p.height();
-    if (layered && ((baseLevel == 0 && levels == p.levels()) || levels == 1) &&
+    if (layered && ((baseLevel == 0 && levels == p.levels()) || !p.info().depth) &&
         ((type == TextureType::k2DArray && p.type() != TextureType::k1DArray) || (type == TextureType::kCube && slices == 6 && square) ||
          (type == TextureType::kCubeArray && slices % 6 == 0 && square) ||
          (type == TextureType::k1DArray && p.type() == TextureType::k1DArray))) {
@@ -1409,8 +1449,10 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
             d.width = L.width;
             d.height = L.height;
             pitch = L.pitch;
-            pitchAlign = 0;
-            while (pitchAlign < log2u(info->bytesPerPixel) && L.pitch % (64u << (pitchAlign + 1)) == 0) pitchAlign++;
+            pitchAlign = levels > 1 ? ~0u : 0;
+            if (levels == 1) {
+                while (pitchAlign < log2u(info->bytesPerPixel) && L.pitch % (64u << (pitchAlign + 1)) == 0) pitchAlign++;
+            }
         }
         std::shared_ptr<Texture> t = adopt(new Texture(p.buffer_, d, info, pitch, p.offset_ + L.offset + uint64_t(baseSlice) * p.sliceBytes(), pitchAlign));
         t->layerPitch_ = p.sliceBytes();

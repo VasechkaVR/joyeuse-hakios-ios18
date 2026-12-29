@@ -88,6 +88,9 @@ public:
     void waitUntilCompleted();
     // how long the GPU had it: from commit to the fence, in nanoseconds (Metal's GPUStartTime..GPUEndTime, roughly)
     int64_t gpuNanoseconds() const { return completedAt_ - committedAt_; }
+    // hardware CP_ALWAYS_ON_COUNTER (19.2 MHz) ticks recorded at GPU start and GPU end of this submission (0 when unset)
+    uint64_t gpuStartTicks() const { return gpuStartTicks_; }
+    uint64_t gpuEndTicks() const { return gpuEndTicks_; }
 
     // --- the blit encoder's work, recorded into this command buffer ---
     bool copy(const Buffer& from, uint64_t fromOffset, const Buffer& to, uint64_t toOffset, uint64_t length);
@@ -254,6 +257,8 @@ public:
     // every fragment texture the null texture (1x1, always in the texture cache): wrong pictures, but a draw's time then
     // says what its shader costs without its texture reads -- a measurement switch, as setGmemOff is a bisect's
     void setNullFsTextures(bool on) { nullFsTextures_ = on; }
+    // supply zeros for unbound constant buffer slots on Metal runtime draws (default false for strict C++/C API tests)
+    void setZeroMissingUbos(bool on) { zeroMissingUbos_ = on; }
     // why the last pass that could not be drawn in GMEM was not (gmemPlan's or gmemDrawOk's reason), empty when none was refused
     const std::string& gmemRefusal() const { return gmemWhy_; }
     // the words recorded so far (what the command processor will read)
@@ -286,6 +291,7 @@ private:
     uint32_t gmemMaxTiles_ = 0;
     bool gmemBinning_ = false;
     bool nullFsTextures_ = false;
+    bool zeroMissingUbos_ = false;
     uint32_t gmemClears_ = 0, gmemClearWords_[kMaxColorOutputs][4] = {};   // (draw's, for the pass it opens)
     std::string gmemWhy_;
     std::unordered_map<uint64_t, uint32_t> ordinals_;   // passes opened so far into each kind of target
@@ -553,6 +559,8 @@ private:
     uint64_t faultsAtCommit_ = 0;                       // the GPU's reset count then: one more by completion = given up, not run
     std::unique_ptr<Bo> commands_;
     int64_t committedAt_ = 0, completedAt_ = 0;
+    uint32_t timeSlot_ = ~0u;
+    uint64_t gpuStartTicks_ = 0, gpuEndTicks_ = 0;
 };
 
 class CommandQueue : public std::enable_shared_from_this<CommandQueue> {
@@ -637,6 +645,8 @@ public:
     // never stored is written for nothing (GmemPlan::dead); once read, it never is again.
     uint32_t everRead(uint64_t kind, uint32_t ordinal);
     void noteRead(uint64_t kind, uint32_t ordinal, uint32_t read);
+    // record start/end CP_ALWAYS_ON_COUNTER ticks around every submitted command buffer (for accurate non-overlapping GPUStartTime/GPUEndTime)
+    void setTimestamps(bool on) { timestamps_.store(on, std::memory_order_relaxed); }
 
 
 private:
@@ -650,6 +660,9 @@ private:
     Gpu& gpu_;
     std::shared_ptr<Texture> null_;   // (under lock_) nullTexture's
     std::shared_ptr<Buffer> vsc_;     // (under lock_) vscBuffer's
+    std::shared_ptr<Buffer> timeRing_; // (under lock_) 256 x 16-byte CP_ALWAYS_ON_COUNTER start/end stamp slots
+    uint32_t nextTimeSlot_ = 0;
+    std::atomic<bool> timestamps_{false};
     // (under poolLock_, a lock of its own: a command buffer gives its stamps back as it is destroyed, which can be under
     // lock_ -- the queue letting go of the last one in flight -- and lock_ there was the window server hung at boot)
     std::mutex poolLock_;

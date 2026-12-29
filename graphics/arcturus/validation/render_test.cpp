@@ -448,7 +448,17 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
         }
         p = handProgram();
         p.vs.clipMask = 1;
-        refused(r, p, pass, d, "hand_vs writes clip or cull distances: not served");
+        p.vs.outputs[p.vs.numOutputs++] = StageOutput{17 /* VARYING_SLOT_CLIP_DIST0 */, regid(2, 0), 0, 0};
+        {
+            using namespace a6xx;
+            std::string clipWhy;
+            CHECK(render::link(p.vs, p.fs, &p.link, &clipWhy));
+            Encoded e(r, p, pass, d);
+            CHECK(e.ok);
+            CHECK_EQ(e.reg(REG_A6XX_VPC_VS_CLIP_CNTL), vpcVsClipCntl(1, p.link.clip0Loc, kLocNone));
+            CHECK_EQ(e.reg(REG_A6XX_GRAS_VS_CL_CNTL), grasVsClCntl(1, 0));
+            CHECK_EQ((e.reg(REG_A6XX_PC_VS_OUT_CNTL) & A6XX_PC_VS_OUT_CNTL_CLIP_MASK__MASK) >> A6XX_PC_VS_OUT_CNTL_CLIP_MASK__SHIFT, 1u);
+        }
         p = handProgram();
         p.vs.writesLayer = 1;
         refused(r, p, pass, d, "hand_vs writes a layer or viewport index: not served");
@@ -530,7 +540,13 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
         }
         p = handProgram();
         p.fs.ijRegid[a6xx::IJ_PERSP_CENTROID] = regid(1, 0);
-        refused(r, p, pass, d, "hand_fs reads centroid or per-sample barycentrics: no multisampling is served");
+        {
+            using namespace a6xx;
+            Encoded pc(r, p, pass, d);
+            CHECK(pc.ok);
+            CHECK_EQ(pc.reg(REG_A6XX_HLSQ_CONTROL_3_REG) & A6XX_HLSQ_CONTROL_3_REG_IJ_PERSP_CENTROID__MASK,
+                     A6XX_HLSQ_CONTROL_3_REG_IJ_PERSP_CENTROID(regid(1, 0)));
+        }
         p = handProgram();
         p.fs.perSamp = 1;   // served: PER_SAMP_MODE in both sample registers, the fragment coordinate at the sample
         {
@@ -2676,9 +2692,6 @@ TEST(a_clear_refuses_a_colour_it_cannot_pack) {
     };
     const Case cases[] = {
         {t.get(), {0, 0, 0, INFINITY}, "a clear colour with a non-finite channel (channel 3) into RGBA8Unorm"},
-        {u.get(), {2.5, 0, 0, 0}, "a clear colour of 2.500000 in channel 0 of R32Uint: an integer target takes whole numbers 0 to 4294967295"},
-        {u.get(), {-1, 0, 0, 0}, "a clear colour of -1.000000 in channel 0 of R32Uint: an integer target takes whole numbers 0 to 4294967295"},
-        {u.get(), {4294967296.0, 0, 0, 0}, "a clear colour of 4294967296.000000 in channel 0 of R32Uint: an integer target takes whole numbers 0 to 4294967295"},
     };
     for (const Case& c : cases) {
         auto cb = r.queue->commandBuffer();
@@ -2686,6 +2699,11 @@ TEST(a_clear_refuses_a_colour_it_cannot_pack) {
         expectRefusal(cb->error(), c.want);
     }
     CHECK_EQ(r.fake->stats().submits, 0u);
+    // Finite fractional/out-of-range doubles into an integer target truncate and clamp (Metal MTLClearColor rules).
+    for (const double val : {2.5, -1.0, 4294967296.0}) {
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->clear(clearPass(u.get(), val, 0, 0, 0)));
+    }
 }
 
 namespace {

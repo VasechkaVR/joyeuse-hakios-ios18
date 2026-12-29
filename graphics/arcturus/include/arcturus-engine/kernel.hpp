@@ -86,6 +86,7 @@ struct KernelTexture {
     uint8_t levelOf = 0;   // an image slot that is one mip level of another binding (the front end's air_resource.level_of_plus1):
                            // the texture bound at levelOf - 1, its level `level` (0xff: past the last, the hole); 0 for any other
     uint8_t level = 0;
+    uint8_t cubeAsArray = 0; // integer texel fetch (txf / isaml.a) on a cube or cube_array: bind 2D-array descriptor over its 6*N faces
 };
 
 struct Kernel {

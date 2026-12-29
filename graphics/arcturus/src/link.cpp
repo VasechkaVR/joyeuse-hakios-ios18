@@ -31,8 +31,10 @@ namespace {
 // varyings start at 32, VARn = 32 + n; the slots between are GL's fixed-function ones, which the front end never emits
 constexpr uint8_t kVaryingSlotPos = 0;
 constexpr uint8_t kVaryingSlotVar0 = 32;
-constexpr uint8_t kVaryingSlotPsiz = 12;   // gl_varying_slot's VARYING_SLOT_PSIZ: a VS's [[point_size]]
-constexpr uint8_t kVaryingSlotPntc = 25;   // [[point_coord]] (compiler.cpp lowers it to this input), filled by the VPC
+constexpr uint8_t kVaryingSlotPsiz = 12;      // gl_varying_slot's VARYING_SLOT_PSIZ: a VS's [[point_size]]
+constexpr uint8_t kVaryingSlotClipDist0 = 17; // gl_varying_slot's VARYING_SLOT_CLIP_DIST0 (shader_enums.h:337)
+constexpr uint8_t kVaryingSlotClipDist1 = 18; // gl_varying_slot's VARYING_SLOT_CLIP_DIST1 (shader_enums.h:338)
+constexpr uint8_t kVaryingSlotPntc = 25;      // [[point_coord]] (compiler.cpp lowers it to this input), filled by the VPC
 // the VPC's locations: VPC_VAR_DISABLE's 4 x 32 bits (Linkage::varmask) and VPC_VARYING_INTERP_MODE's / PS_REPL_MODE's 8 x
 // 16 (Linkage::interpMode, psReplMode) -- what the stride, the position and the point size must fit in too
 constexpr uint32_t kMaxLocations = 128;
@@ -135,6 +137,8 @@ bool link(const Stage& vs, const Stage& fs, Linkage* out, std::string* why) {
         if (!linkAdd(l, in.slot, vs.outputs[k].regid, in.compmask, in.inloc)) {
             return refuse(why, "the link holds " + std::to_string(kMaxStageOutputs) + " entries and the fragment stage reads more varyings than that");
         }
+        if (in.slot == kVaryingSlotClipDist0) l.clip0Loc = in.inloc;
+        if (in.slot == kVaryingSlotClipDist1) l.clip1Loc = in.inloc;
         // VPC_VARYING_INTERP_MODE: INTERP_FLAT for each component of a flat input, at two bits per location
         // (tu_pipeline.cc tu6_emit_vpc_varying_modes; fd6_program.cc emit_interp_state); smooth is the zero
         if (in.flat) {
@@ -158,9 +162,14 @@ bool link(const Stage& vs, const Stage& fs, Linkage* out, std::string* why) {
     // takes linkage.varmask BEFORE the position is appended (fd6_program.cc:654-658); ir3_link_add would set the
     // position's bits too, so they are taken back after it
     uint32_t varyingsOnly[4] = {l.varmask[0], l.varmask[1], l.varmask[2], l.varmask[3]};
-    // (the position's four locations, and the point size's one after them, inside the VPC's too: past them linkAdd's
-    // varmask[] ran off its four words into positionLoc, and the stride past what the VPC has)
-    if (l.maxLoc + 4 + (vs.pointSizeRegid != a6xx::kRegidNone ? 1 : 0) > kMaxLocations) {
+    const uint8_t clipCullMask = vs.clipMask | vs.cullMask;
+    const int clip0Idx = (clipCullMask & 0xf) != 0 ? findOutput(vs, kVaryingSlotClipDist0) : -1;
+    const int clip1Idx = (clipCullMask >> 4) != 0 ? findOutput(vs, kVaryingSlotClipDist1) : -1;
+    const uint32_t extraClipLocs = (l.clip0Loc == 0xff && clip0Idx >= 0 ? lastBit(clipCullMask & 0xf) : 0u) +
+                                   (l.clip1Loc == 0xff && clip1Idx >= 0 ? lastBit(clipCullMask >> 4) : 0u);
+    // (the position's four locations, the point size's one, and any clip/cull distances after them, inside the VPC's too:
+    // past them linkAdd's varmask[] ran off its four words into positionLoc, and the stride past what the VPC has)
+    if (l.maxLoc + 4 + (vs.pointSizeRegid != a6xx::kRegidNone ? 1 : 0) + extraClipLocs > kMaxLocations) {
         return refuse(why, "the fragment stage's varyings take " + std::to_string(l.maxLoc) + " of the VPC's " + std::to_string(kMaxLocations) +
                                " locations: no room left for the position" + (vs.pointSizeRegid != a6xx::kRegidNone ? " and the point size" : ""));
     }
@@ -175,6 +184,23 @@ bool link(const Stage& vs, const Stage& fs, Linkage* out, std::string* why) {
         l.psizeLoc = l.maxLoc;
         if (!linkAdd(l, kVaryingSlotPsiz, uint8_t(vs.pointSizeRegid), 0x1, uint8_t(l.maxLoc))) {
             return refuse(why, "the link holds " + std::to_string(kMaxStageOutputs) + " entries and has no room left for the point size");
+        }
+        for (uint32_t i = 0; i < 4; i++) l.varmask[i] = varyingsOnly[i];
+    }
+    // --- clip / cull distances after point size when not read by the FS (tu6_emit_vpc, tu_pipeline.cc:949-962)
+    l.clipMask = vs.clipMask;
+    l.cullMask = vs.cullMask;
+    if (l.clip0Loc == 0xff && clip0Idx >= 0) {
+        l.clip0Loc = l.maxLoc;
+        if (!linkAdd(l, kVaryingSlotClipDist0, vs.outputs[clip0Idx].regid, uint8_t(clipCullMask & 0xf), uint8_t(l.maxLoc))) {
+            return refuse(why, "the link holds " + std::to_string(kMaxStageOutputs) + " entries and has no room left for clip distances 0..3");
+        }
+        for (uint32_t i = 0; i < 4; i++) l.varmask[i] = varyingsOnly[i];
+    }
+    if (l.clip1Loc == 0xff && clip1Idx >= 0) {
+        l.clip1Loc = l.maxLoc;
+        if (!linkAdd(l, kVaryingSlotClipDist1, vs.outputs[clip1Idx].regid, uint8_t(clipCullMask >> 4), uint8_t(l.maxLoc))) {
+            return refuse(why, "the link holds " + std::to_string(kMaxStageOutputs) + " entries and has no room left for clip distances 4..7");
         }
         for (uint32_t i = 0; i < 4; i++) l.varmask[i] = varyingsOnly[i];
     }

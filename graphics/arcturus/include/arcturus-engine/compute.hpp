@@ -69,6 +69,10 @@ struct Bindings {
     // texture slots holding the queue's null texture because the application bound nothing there (a draw's own doing,
     // CommandBuffer::draw): sampled as the null slot is, in whatever dimension and class the shader declares
     uint32_t nullMask = 0;
+    // non-uniform dispatch sub-grid overrides for ir3_driver_params_cs (num_work_groups and base_group); zeros keep
+    // the dispatch's own group counts and base (0, 0, 0)
+    uint32_t totalGroups[3] = {0, 0, 0};
+    uint32_t baseGroup[3] = {0, 0, 0};
 };
 
 namespace compute {
@@ -93,10 +97,11 @@ constexpr uint32_t kTableTimestampsAt = 6720;   // the two timestamp words the c
 // and CP_LOAD_STATE6 reads from 16): two vec4s, one under the kernel's own count slot, one under the driver params,
 // each with the word its fourth lane would otherwise overwrite
 constexpr uint32_t kTableIndirectAt = 6736;
-static_assert(kTableTexConstAt % 64 == 0 && kTableTexSampAt % 16 == 0 && kTableBorderColorAt % 128 == 0, "the tables' alignments");
+constexpr uint32_t kTableRtConstsAt = 7168;     // 128 bytes (32 dwords) for threadgroupBases / runtime grid constants UBO (ldc fallback)
+static_assert(kTableTexConstAt % 64 == 0 && kTableTexSampAt % 16 == 0 && kTableBorderColorAt % 128 == 0 && kTableRtConstsAt % 16 == 0, "the tables' alignments");
 static_assert(kTableIbosAt + kMaxIbos * 64 <= kTableTexConstAt && kTableTexConstAt + kMaxTextureSlots * 64 <= kTableTexSampAt &&
               kTableTexSampAt + kMaxTextureSlots * 16 <= kTableHoleAt && kTableIndirectAt + 32 <= kTableBorderColorAt &&
-              kTableBorderColorAt + 3 * 128 <= kTableBytes &&
+              kTableBorderColorAt + 3 * 128 <= kTableRtConstsAt && kTableRtConstsAt + 128 <= kTableBytes &&
               kTableHoleAt + 64 <= kTableTimestampsAt && kTableTimestampsAt + 16 <= kTableIndirectAt && kTableIndirectAt % 16 == 0 &&
               kTableIndirectAt + 32 <= kTableBytes, "the table's parts fit");
 // An IBO slot ir3 counts but the kernel never addresses (a device buffer at [[buffer(5)]] alone leaves slots 0-4; a

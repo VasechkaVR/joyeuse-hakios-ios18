@@ -104,7 +104,7 @@ struct Stage {
     uint32_t instanceIdRegid; // SYSTEM_VALUE_INSTANCE_ID -> VFD_CONTROL_1.REGID4INST
     uint32_t positionRegid;   // VARYING_SLOT_POS -> the linkage's position entry, VPC_VS_PACK.POSITIONLOC; refused when kRegidNone
     uint32_t pointSizeRegid;  // VARYING_SLOT_PSIZ; refused when valid
-    uint8_t clipMask, cullMask, writesLayer, writesViewport;   // refused when non-zero
+    uint8_t clipMask, cullMask, writesLayer, writesViewport;   // writesLayer/writesViewport refused when non-zero
 
     // --- a fragment stage ---
     uint32_t totalIn;         // fs->total_in: VPC_CNTL_0.NUMNONPOSVAR and .VARYING, SP_FS_CTRL_REG0.VARYING, HLSQ_FS_CNTL_0.VARYINGS, RB_RENDER_CONTROL0.UNK10
@@ -125,6 +125,7 @@ struct Stage {
     SamplerPrefetch prefetch[kMaxSamplerPrefetch];
     uint8_t prefetchEndOfQuad;          // SP_FS_PREFETCH_CNTL.ENDOFQUAD: the prefetch is the last use of helper invocations
     uint8_t pad3[3];
+    uint32_t floatAttrMask = 0;         // bit loc = 1 iff VS [[attribute(loc)]] has float/half NIR variable type (VFD_DECODE_INSTR_FLOAT)
 };
 
 // --- the link of a VS with an FS, as ir3_link_shaders computes it (ir3_shader.h) -----------------------------------------
@@ -140,6 +141,10 @@ struct Linkage {
     uint32_t psReplMode[8];   // VPC_VARYING_PS_REPL_MODE[i]: zeros (no point sprites); written as fd6 writes them, all eight
     uint32_t mrtComponents;   // SP_FS_RENDER_COMPONENTS / RB_RENDER_COMPONENTS: 0xf per colour output written
     uint32_t psizeLoc = 0xff; // VPC_VS_PACK.PSIZELOC: the VS's [[point_size]], linked after the position (0xff: none written)
+    uint32_t clip0Loc = 0xff; // VPC_VS_CLIP_CNTL.CLIP_DIST_03_LOC (0xff: none)
+    uint32_t clip1Loc = 0xff; // VPC_VS_CLIP_CNTL.CLIP_DIST_47_LOC (0xff: none)
+    uint8_t clipMask = 0;     // GRAS_VS_CL_CNTL.CLIP_MASK
+    uint8_t cullMask = 0;     // GRAS_VS_CL_CNTL.CULL_MASK
 };
 
 // --- the vertex descriptor (MTLVertexDescriptor), in Metal's own numbers -------------------------------------------------
@@ -372,6 +377,7 @@ struct Draw {
     uint32_t visibilityMode = 0;
     uint64_t visibilityOffset = 0;
     bool visibilityReset = false;
+    bool depthClamp = false;  // -setDepthClipMode:MTLDepthClipModeClamp (GRAS_CL_CNTL / RB_DEPTH_CNTL)
 };
 
 namespace render {
@@ -516,6 +522,8 @@ struct Options {
     uint8_t rotate2d = 0;        // encodeBlit's RB_2D_BLIT_CNTL.ROTATE (a6xx_rotation: 0, 90, 180, 270, hflip, vflip as 0..5);
                                  // a quarter turn takes a destination rectangle of the source's sides swapped
     bool batchQuick = false;     // inside a command buffer past pass 0: static HW state & border colors are already loaded
+    uint8_t blitAspect = 0;      // encodeBlit: 0 colour/default, 1 depth plane, 2 stencil plane
+    bool zeroMissingUbos = false; // supply zeros for unbound constant buffer slots (Metal runtime draws like SceneKit commonprofile_frag)
 };
 // A draw joins the open pass only with options equal to the pass's, compared as bytes (CommandBuffer::draw): with a
 // member wider than a byte the struct had padding, which a stack-made Options leaves as garbage, and draws that should

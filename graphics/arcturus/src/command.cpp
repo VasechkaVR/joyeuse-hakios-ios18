@@ -859,11 +859,47 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     // every command buffer ends with the GPU idle: what Metal's completion promises, that the work is done
     cb->stream_.waitMemWrites();
     cb->stream_.waitForIdle();
+    // Optional hardware CP_ALWAYS_ON_COUNTER (19.2 MHz) start & end stamps around the command buffer's work
+    std::shared_ptr<Buffer> timeRing;
+    uint32_t timeSlot = ~0u;
+    pm4::Stream prefix;
+    if (timestamps_.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::mutex> tg(lock_);
+        if (timeRing_ == nullptr) {
+            std::string why;
+            timeRing_ = newBuffer(gpu_, 4096, &why);
+        }
+        if (timeRing_ != nullptr && timeRing_->contents() != nullptr) {
+            timeRing = timeRing_;
+            timeSlot = nextTimeSlot_++ & 255u;
+            std::memset(static_cast<uint8_t*>(timeRing->contents()) + 16ull * timeSlot, 0, 16);
+            const uint64_t startAt = timeRing->gpuAddress() + 16ull * timeSlot;
+            const uint64_t endAt = startAt + 8;
+            const uint32_t sw[3] = {a6xx::CP_REG_TO_MEM_0_REG(0x0980) | a6xx::CP_REG_TO_MEM_0_CNT(2) | a6xx::CP_REG_TO_MEM_0_64B,
+                                    uint32_t(startAt), uint32_t(startAt >> 32)};
+            prefix.packet(a6xx::CP_REG_TO_MEM, sw, 3);
+            const uint32_t ew[3] = {a6xx::CP_REG_TO_MEM_0_REG(0x0980) | a6xx::CP_REG_TO_MEM_0_CNT(2) | a6xx::CP_REG_TO_MEM_0_64B,
+                                    uint32_t(endAt), uint32_t(endAt >> 32)};
+            cb->stream_.packet(a6xx::CP_REG_TO_MEM, ew, 3);
+            cb->stream_.waitMemWrites();
+            cb->use(*timeRing, true);
+            cb->timeSlot_ = timeSlot;
+        }
+    }
     const std::vector<uint32_t>& w = cb->stream_.words();
+    const std::vector<uint32_t>& pw = prefix.words();
     // the stream as runs the GPU's IB_SIZE can count, cut between packets: one IB1 a run, run in order (a stream of
     // more than 2^20 words -- some thousands of draws in one command buffer -- was handed over as one, and the command
     // processor ran its size modulo 2^20)
     std::vector<std::pair<uint32_t, uint32_t>> runs = pm4::ibRuns(w);
+    if (!pw.empty()) {
+        if (runs.size() == 1 && runs[0].first == 0 && runs[0].second + pw.size() <= pm4::kMaxIbWords) {
+            runs[0].second += uint32_t(pw.size());
+        } else {
+            for (auto& r : runs) r.first += uint32_t(pw.size());
+            runs.insert(runs.begin(), {0u, uint32_t(pw.size())});
+        }
+    }
     if (runs.size() > Gpu::kMaxSubmitCmds) {
         cb->error_ = "a command stream of " + std::to_string(w.size()) + " words: more than the " + std::to_string(Gpu::kMaxSubmitCmds) +
                      " indirect buffers of " + std::to_string(pm4::kMaxIbWords) + " words one submission takes";
@@ -872,14 +908,16 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     }
     for (auto& r : runs) r.first *= 4;   // (in bytes into the command buffer's memory)
     int error = 0;
-    cb->commands_ = takeCommandBo(4 * w.size(), &error);
+    cb->commands_ = takeCommandBo(4 * (pw.size() + w.size()), &error);
     if (cb->commands_ == nullptr) {
         cb->error_ = std::string("no memory for the command stream: ") + strerror(error);
         cb->finish(CommandBuffer::kError);
         return;
     }
     // the stream is written in order, as write-combined memory wants it, and read back by nobody
-    memcpy(cb->commands_->cpu(), w.data(), 4 * w.size());
+    auto* cmdDst = static_cast<uint8_t*>(cb->commands_->cpu());
+    if (!pw.empty()) memcpy(cmdDst, pw.data(), 4 * pw.size());
+    memcpy(cmdDst + 4 * pw.size(), w.data(), 4 * w.size());
     std::unique_lock<std::mutex> g(lock_);  // the fences of one queue are handed out in commit order
     // (its words are in the GPU's buffer now: the memory goes to the next command buffer, a few kept at most)
     if (spareStreams_.size() < kSpareStreams) spareStreams_.push_back(cb->stream_.release());
@@ -917,6 +955,11 @@ void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
         g.unlock();
         int e = gpu_.wait(id_, cb->fence_, kPatienceNs);
         cb->completedAt_ = gpu_.transport().nowNs();
+        if (e == 0 && cb->timeSlot_ != ~0u && timeRing_ != nullptr && timeRing_->contents() != nullptr) {
+            const auto* st = reinterpret_cast<const volatile uint64_t*>(static_cast<const uint8_t*>(timeRing_->contents()) + 16ull * cb->timeSlot_);
+            cb->gpuStartTicks_ = st[0];
+            cb->gpuEndTicks_ = st[1];
+        }
         // A fence that passed is not yet a submission that ran. When the kernel resets a hung GPU (gpu_recover=1) it
         // gives up everything the GPU had been given, the hung submission and those behind it in the ring, by setting
         // the fence word to the last submission's number -- so their waits end as if they had run (darwin_gpu_recover:

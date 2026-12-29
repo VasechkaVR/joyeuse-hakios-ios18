@@ -677,6 +677,7 @@ static unsigned hm_gmem_max_tiles(void);              /* metal_gmem_max_tiles=N:
 - (void)darwinShadowYCbCr:(IOSurfaceRef)surface format:(MTLPixelFormat)format;
 - (void)darwinRefreshShadow;
 - (void)darwinSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length;
+- (void)darwinSetSwizzle:(MTLTextureSwizzleChannels)swizzle;
 - (unsigned)darwinStorageKind;   /* metal_fps=timeline: 0 a surface's, else 1 + its storage mode */
 - (BOOL)darwinMemoryless;         /* asked for with MTLStorageModeMemoryless */
 - (void)darwinKeepMemoryAs:(const unsigned *)shape;   /* its memory to hm_memoryless_give at dealloc, as a texture of SHAPE */
@@ -1424,7 +1425,9 @@ hm_argument_size(MTLDataType type, NSUInteger *size, NSUInteger *align, BOOL *da
 }
 @end
 
-@interface DarwinReflBinding : NSObject <MTLBinding> {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+@interface DarwinReflBinding : MTLArgument <MTLBinding> {
 @public
 	NSString *_name;
 	MTLBindingType _type;
@@ -1441,13 +1444,26 @@ hm_argument_size(MTLDataType type, NSUInteger *size, NSUInteger *align, BOOL *da
 - (MTLArgumentAccess)access { return _access; }
 - (NSUInteger)index { return _index; }
 - (BOOL)isUsed { return _used; }
-- (BOOL)isArgument { return NO; }
+- (BOOL)isActive { return _used; }
+- (BOOL)isArgument { return YES; }
+- (NSUInteger)arrayLength { return 1; }
+- (NSUInteger)bufferAlignment { return 0; }
+- (NSUInteger)bufferDataSize { return 0; }
+- (MTLDataType)bufferDataType { return MTLDataTypeNone; }
+- (MTLStructType *)bufferStructType { return nil; }
+- (MTLPointerType *)bufferPointerType { return nil; }
+- (NSUInteger)threadgroupMemoryAlignment { return 0; }
+- (NSUInteger)threadgroupMemoryDataSize { return 0; }
+- (MTLTextureType)textureType { return MTLTextureType2D; }
+- (MTLDataType)textureDataType { return MTLDataTypeNone; }
+- (BOOL)isDepthTexture { return NO; }
 - (NSString *)description
 {
 	return [NSString stringWithFormat:@"<%@ %@ type %ld at %lu%s>", [self class], _name, (long)_type, (unsigned long)_index,
 					  _used ? "" : ", unused"];
 }
 @end
+#pragma clang diagnostic pop
 
 @interface DarwinReflBufferBinding : DarwinReflBinding <MTLBufferBinding> {
 @public
@@ -1583,8 +1599,8 @@ hm_refl_descriptor(MTLDataType type)
 - (NSArray *)tileBindings { return @[]; }
 - (NSArray *)objectBindings { return @[]; }
 - (NSArray *)meshBindings { return @[]; }
-- (NSArray *)vertexArguments { return @[]; }
-- (NSArray *)fragmentArguments { return @[]; }
+- (NSArray *)vertexArguments { return _vertex; }
+- (NSArray *)fragmentArguments { return _fragment; }
 - (NSArray *)tileArguments { return @[]; }
 @end
 
@@ -1597,7 +1613,7 @@ hm_refl_descriptor(MTLDataType type)
 @implementation DarwinReflCompute
 - (void)dealloc { [_bindings release]; [super dealloc]; }
 - (NSArray *)bindings { return _bindings; }
-- (NSArray *)arguments { return @[]; }
+- (NSArray *)arguments { return _bindings; }
 @end
 
 /* a number's MTLDataType from its MSL name ("float4x4", "packed_half3", "uchar"); None for anything else */
@@ -2037,10 +2053,13 @@ HM_REFUSES_OUT_LOUD
 @interface ArcturusSamplerState : _MTLSamplerState {
 	arcturus_engine_sampler *_darwinSampler;
 	uint64_t _darwinUniqueIdentifier;   /* -[_MTLSamplerState uniqueIdentifier] is a nil-stub, and gpuResourceID is built on it */
+	struct arcturus_engine_sampler_desc _desc;
+	NSMutableDictionary *_lodCache;     /* @(lodMinBits<<32 | lodMaxBits) -> NSValue(arcturus_engine_sampler *) */
 }
 - (instancetype)initWithDarwinDevice:(ArcturusDevice *)device sampler:(arcturus_engine_sampler *)sampler
-			  descriptor:(MTLSamplerDescriptor *)descriptor;
+			  descriptor:(MTLSamplerDescriptor *)descriptor desc:(const struct arcturus_engine_sampler_desc *)desc;
 - (arcturus_engine_sampler *)darwinSampler;
+- (arcturus_engine_sampler *)darwinSamplerWithLodMin:(float)lodMin max:(float)lodMax;
 @end
 
 @interface ArcturusComputePipelineState : _MTLComputePipelineState {
@@ -2114,12 +2133,18 @@ HM_REFUSES_OUT_LOUD
 	dispatch_queue_t _completionQueue;       /* only where Apple's own ivar is missing */
 	dispatch_queue_t _deferred;              /* commits held for an event, in commit order; made on the first one */
 	long _deferring;                         /* commits on _deferred not yet made (atomic) */
+	pthread_mutex_t _enqLock;                /* guards _enqList and _enqDraining for -enqueue FIFO ordering */
+	NSMutableArray *_enqList;                /* NSValue(nonretained ArcturusCommandBuffer *) in enqueue order */
+	BOOL _enqDraining;
 }
 - (instancetype)initWithDarwinDevice:(ArcturusDevice *)device descriptor:(id)descriptor;
 - (arcturus_engine_queue *)darwinQueue;
 - (dispatch_queue_t)darwinCompletionQueue;
 - (BOOL)darwinDeferring;
 - (void)darwinDefer:(dispatch_block_t)commit;
+- (void)darwinEnqueueBuffer:(id)cb;
+- (void)darwinCancelEnqueued:(id)cb;
+- (void)darwinCommitBuffer:(id)cb;
 @end
 
 @interface ArcturusCommandBuffer : _MTLCommandBuffer {
@@ -2128,9 +2153,14 @@ HM_REFUSES_OUT_LOUD
 	NSMutableArray *_scheduled, *_completed; /* handler blocks, copied to the heap */
 	NSError *_error;
 	BOOL _committed;
+	BOOL _enqueued;                          /* -enqueue reserved a slot in _queue->_enqList */
+	BOOL _enqReady;                          /* -commit called; ready to submit once at head of _queue->_enqList */
 	BOOL _completedTaken;                    /* (under @synchronized) darwinCompletedNow has taken _completed: a handler now is run at once */
 	BOOL _owesSlot;                          /* holds one of the queue's maxCommandBufferCount slots */
-	double _committedAt;                     /* host seconds, for the GPU times Metal reports */
+	double _committedAt;                     /* host seconds at commit (kernelStartTime) */
+	double _scheduledAt;                     /* host seconds when submitted to kernel (kernelEndTime) */
+	double _completedAt;                     /* host seconds when GPU completed */
+	double _gpuStartAt, _gpuEndAt;           /* hardware CP_ALWAYS_ON_COUNTER start/end anchored to host seconds */
 	double _createdAt;                       /* ...and when it was made: metal_fps's encoding time */
 	NSUInteger _protectionOptions;
 	NSMutableArray *_signals, *_waits;       /* { ArcturusEvent, value }: applied at completion / met before the GPU sees it */
@@ -2149,6 +2179,12 @@ HM_REFUSES_OUT_LOUD
 - (void)darwinTurnAtCommit:(id)texture;
 - (arcturus_engine_cb *)darwinCommandBuffer;
 - (double)darwinCreatedAt;
+- (BOOL)darwinIsEnqueued;
+- (void)darwinMarkEnqueued;
+- (BOOL)darwinIsEnqReady;
+- (void)darwinMarkEnqReady;
+- (void)darwinEnsureSentSemaphore;
+- (void)darwinSubmitCommitted;
 @end
 
 /* A parallel render encoder: one pass whose draws come from several sub-encoders, filled on any thread in any order and
@@ -2182,6 +2218,7 @@ HM_REFUSES_OUT_LOUD
 	ArcturusTexture *_textures[HM_MAX_TEXTURES];         /* by Metal texture index: a sampled texture or an image, the kernel decides */
 	unsigned _highestTexture;
 	ArcturusSamplerState *_samplers[HM_MAX_SAMPLERS];    /* by Metal sampler index */
+	arcturus_engine_sampler *_sampPtr[HM_MAX_SAMPLERS];  /* may hold a per-binding LOD-clamped variant from _samplers[i] */
 	unsigned _highestSampler;
 	NSMutableArray *_scratch;                   /* the buffers -setBytes: made, alive until -endEncoding */
 	NSUInteger _threadgroupLength;              /* setThreadgroupMemoryLength: at index 0, given to each dispatch */
@@ -4335,9 +4372,10 @@ hm_set_vertex_descriptor(arcturus_engine_program *program, MTLVertexDescriptor *
 	}
 	/* the stencil is the S8 plane of a Depth32Float_Stencil8 texture, so a stencil format is that one, alone or with the
 	 * same depth format beside it */
-	if ([d stencilAttachmentPixelFormat] != MTLPixelFormatInvalid && [d stencilAttachmentPixelFormat] != MTLPixelFormatDepth32Float_Stencil8) {
-		return [NSString stringWithFormat:@"a stencil attachment pixel format of %lu; Depth32Float_Stencil8 (260) is the stencil "
-						  "format served", (unsigned long)[d stencilAttachmentPixelFormat]];
+	if ([d stencilAttachmentPixelFormat] != MTLPixelFormatInvalid && [d stencilAttachmentPixelFormat] != MTLPixelFormatDepth32Float_Stencil8 &&
+	    [d stencilAttachmentPixelFormat] != MTLPixelFormatStencil8) {
+		return [NSString stringWithFormat:@"a stencil attachment pixel format of %lu; Stencil8 (253) and Depth32Float_Stencil8 (260) are the stencil "
+						  "formats served", (unsigned long)[d stencilAttachmentPixelFormat]];
 	}
 	if ([d rasterSampleCount] != 1 && [d rasterSampleCount] != 2 && [d rasterSampleCount] != 4) {
 		return [NSString stringWithFormat:@"rasterSampleCount %lu; 1, 2 and 4 samples are served", (unsigned long)[d rasterSampleCount]];
@@ -4350,8 +4388,11 @@ hm_set_vertex_descriptor(arcturus_engine_program *program, MTLVertexDescriptor *
 	if (![d isRasterizationEnabled]) {
 		return @"rasterizationEnabled is NO; a pipeline that rasterizes nothing has nothing to draw here (no stream-out)";
 	}
-	if ([d inputPrimitiveTopology] != MTLPrimitiveTopologyClassUnspecified && [d inputPrimitiveTopology] != MTLPrimitiveTopologyClassTriangle) {
-		return [NSString stringWithFormat:@"input primitive topology class %lu; triangles (3, or unspecified 0) are what step one draws",
+	if ([d inputPrimitiveTopology] != MTLPrimitiveTopologyClassUnspecified &&
+	    [d inputPrimitiveTopology] != MTLPrimitiveTopologyClassPoint &&
+	    [d inputPrimitiveTopology] != MTLPrimitiveTopologyClassLine &&
+	    [d inputPrimitiveTopology] != MTLPrimitiveTopologyClassTriangle) {
+		return [NSString stringWithFormat:@"input primitive topology class %lu; unspecified (0), points (1), lines (2) and triangles (3) are served",
 						  (unsigned long)[d inputPrimitiveTopology]];
 	}
 	if ([d maxVertexAmplificationCount] > 1) {
@@ -4881,7 +4922,7 @@ hm_target_samples(NSUInteger asked)
 		size_t size = sizeof(args) - 1;
 		const char *at;
 
-		boot = 2;
+		boot = 4;
 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (at = strstr(args, "metal_max_samples=")) != NULL) {
 			boot = atoi(at + strlen("metal_max_samples="));
 		}
@@ -5148,17 +5189,17 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 		HM_ONCE("a texture was asked for with usage Unknown (0); it is given shader read, shader write and render target, the "
 			"three uses one has here\n");
 		usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
-		if ([descriptor pixelFormat] == MTLPixelFormatDepth32Float || [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8) {
-			usage = MTLTextureUsageRenderTarget;   /* a depth texture is tiled and is an attachment alone (arcturus-engine's texture.hpp) */
+		if ([descriptor pixelFormat] == MTLPixelFormatDepth32Float || [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8 ||
+		    [descriptor pixelFormat] == MTLPixelFormatStencil8) {
+			usage = MTLTextureUsageRenderTarget;   /* depth/stencil textures are tiled and are attachments */
 		}
 		{
 			unsigned bw = 1, bh = 1, bytes = 0;
 
-			if (arcturus_engine_format_block((unsigned)[descriptor pixelFormat], &bw, &bh, &bytes) && (bw > 1 || bh > 1)) {
-				usage = MTLTextureUsageShaderRead;   /* a compressed format is sampled alone */
-			} else if ([descriptor textureType] == MTLTextureTypeCube || [descriptor textureType] == MTLTextureTypeCubeArray ||
-				   [descriptor textureType] == MTLTextureType1DArray) {
-				/* their faces and layers are drawn into and sampled; a kernel does not store into them here */
+			if ([descriptor pixelFormat] == MTLPixelFormatRGB9E5Float ||
+			    (arcturus_engine_format_block((unsigned)[descriptor pixelFormat], &bw, &bh, &bytes) && (bw > 1 || bh > 1))) {
+				usage = MTLTextureUsageShaderRead;   /* sampled-only formats */
+			} else if ([descriptor textureType] == MTLTextureType1DArray) {
 				usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
 			}
 		}
@@ -5180,14 +5221,10 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 							    "(lossless, 0, is what every texture here is)", (long)[descriptor compressionType]]);
 	}
 	swizzle = [descriptor swizzle];
-	if (swizzle.red != MTLTextureSwizzleRed || swizzle.green != MTLTextureSwizzleGreen || swizzle.blue != MTLTextureSwizzleBlue ||
-	    swizzle.alpha != MTLTextureSwizzleAlpha) {
-		return hm_refuse_texture([NSString stringWithFormat:@"a swizzle of (%u %u %u %u); only the identity (red 2, green 3, blue 4, "
-							    "alpha 5) is served: the descriptor's own swizzle field carries the format's channel "
-							    "order", swizzle.red, swizzle.green, swizzle.blue, swizzle.alpha]);
-	}
+	const BOOL hasSwizzle = swizzle.red != MTLTextureSwizzleRed || swizzle.green != MTLTextureSwizzleGreen ||
+				swizzle.blue != MTLTextureSwizzleBlue || swizzle.alpha != MTLTextureSwizzleAlpha;
 	/* (a memoryless texture of one 1D or 2D slice: its memory from hm_memoryless_take, and back there at its dealloc) */
-	const BOOL memoryless = [descriptor storageMode] == MTLStorageModeMemoryless && !hm_compress(descriptor, usage) &&
+	const BOOL memoryless = [descriptor storageMode] == MTLStorageModeMemoryless && !hasSwizzle && !hm_compress(descriptor, usage) &&
 				([descriptor textureType] == MTLTextureType2D || [descriptor textureType] == MTLTextureType1D);
 	/* (metal_ubwc_rt=1 with metal_fps: a large render target left linear says what of it hm_compress turned down, the first 12) */
 	static unsigned linearSaid;
@@ -5262,9 +5299,20 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 							    (unsigned long)[descriptor height], (unsigned long)[descriptor pixelFormat],
 							    (unsigned long)usage, arcturus_engine_error()]);
 	}
+	if (hasSwizzle) {
+		arcturus_engine_texture *sw = arcturus_engine_texture_new_swizzled(texture, swizzle.red, swizzle.green, swizzle.blue, swizzle.alpha);
+		if (sw == NULL) {
+			arcturus_engine_texture_free(texture);
+			return hm_refuse_texture([NSString stringWithFormat:@"a swizzle of (%u %u %u %u): %s", swizzle.red, swizzle.green, swizzle.blue,
+								    swizzle.alpha, arcturus_engine_error()]);
+		}
+		arcturus_engine_texture_free(texture);
+		texture = sw;
+	}
 	/* (private and memoryless memory is the GPU's alone: what a pass in tiles leaves undefined there is not loaded again) */
 	arcturus_engine_texture_set_gpu_only(texture, [descriptor storageMode] == MTLStorageModePrivate || memoryless);
 	ArcturusTexture *made = [[ArcturusTexture alloc] initWithDarwinDevice:self texture:texture descriptor:descriptor usage:usage];
+	if (hasSwizzle && made != nil) [made darwinSetSwizzle:swizzle];
 	if (memoryless && made != nil) [made darwinKeepMemoryAs:shape];
 	if (made != nil && [descriptor textureType] == MTLTextureType2DMultisample && hm_target_samples([descriptor sampleCount]) != [descriptor sampleCount]) {
 		[made darwinAskedSamples:[descriptor sampleCount]];
@@ -5602,7 +5650,7 @@ hm_refuse_sampler(NSString *why)
 							    desc.t_address, desc.r_address, desc.border_color, desc.compare_function,
 							    desc.max_anisotropy, arcturus_engine_error()]);
 	}
-	return [[ArcturusSamplerState alloc] initWithDarwinDevice:self sampler:sampler descriptor:descriptor];
+	return [[ArcturusSamplerState alloc] initWithDarwinDevice:self sampler:sampler descriptor:descriptor desc:&desc];
 }
 
 /* Both halves of a depth/stencil state are served (arcturus-engine's DepthState and StencilState): the faces are read into
@@ -5626,7 +5674,7 @@ hm_refuse_sampler(NSString *why)
  * asks for four anyway (Maps) is drawn with two (hm_target_samples). */
 - (BOOL)supportsSampleCount:(NSUInteger)count
 {
-	return count == 1 || count == 2;
+	return count == 1 || count == 2 || count == 4;
 }
 
 /* MTLArgumentDescriptor members, in the layout the front end reads back (ArcturusArgumentEncoder) */
@@ -5660,7 +5708,8 @@ hm_refuse_sampler(NSString *why)
 	}
 	MTLTextureUsage usage = [descriptor usage] & ~(MTLTextureUsage)MTLTextureUsagePixelFormatView;
 	const MTLTextureType type = [descriptor textureType];
-	const BOOL depth = [descriptor pixelFormat] == MTLPixelFormatDepth32Float || [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8;
+	const BOOL depth = [descriptor pixelFormat] == MTLPixelFormatDepth32Float || [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8 ||
+			   [descriptor pixelFormat] == MTLPixelFormatStencil8;
 	const unsigned layers = type == MTLTextureType2DArray || type == MTLTextureType1DArray ? (unsigned)[descriptor arrayLength] :
 				type == MTLTextureTypeCubeArray ? (unsigned)[descriptor arrayLength] * 6 : type == MTLTextureTypeCube ? 6 :
 				type == MTLTextureType3D ? (unsigned)[descriptor depth] : 1;
@@ -5961,6 +6010,12 @@ HM_REFUSES_OUT_LOUD
 	_deallocator = Block_copy(deallocator);
 	_deallocBytes = bytes;
 	_deallocLength = length;
+}
+
+- (void)darwinSetSwizzle:(MTLTextureSwizzleChannels)swizzle
+{
+	_swizzled = YES;
+	_swizzle = swizzle;
 }
 
 /* --- <MTLResource>: one kind of memory, described as what it is (the buffer says the same) --- */
@@ -6564,6 +6619,7 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 HM_REFUSES_OUT_LOUD
 
 - (instancetype)initWithDarwinDevice:(ArcturusDevice *)device sampler:(arcturus_engine_sampler *)sampler descriptor:(MTLSamplerDescriptor *)descriptor
+				desc:(const struct arcturus_engine_sampler_desc *)desc
 {
 	/* the designated initialiser, given only what -newSamplerStateWithDescriptor: has already checked it accepts: it
 	 * keeps the device (retained), the label (copied) and the pixel format, and answers <MTLSamplerState> from them */
@@ -6574,11 +6630,18 @@ HM_REFUSES_OUT_LOUD
 	}
 	_darwinSampler = sampler;
 	_darwinUniqueIdentifier = hm_next_resource_id();
+	if (desc != NULL) _desc = *desc;
 	return self;
 }
 
 - (void)dealloc
 {
+	if (_lodCache != nil) {
+		for (NSValue *v in [_lodCache allValues]) {
+			arcturus_engine_sampler_free((arcturus_engine_sampler *)[v pointerValue]);
+		}
+		[_lodCache release];
+	}
 	if (_darwinSampler != NULL) {
 		arcturus_engine_sampler_free(_darwinSampler);   /* a dispatch copied its four words; nothing in flight points at it */
 	}
@@ -6586,6 +6649,30 @@ HM_REFUSES_OUT_LOUD
 }
 
 - (arcturus_engine_sampler *)darwinSampler { return _darwinSampler; }
+
+- (arcturus_engine_sampler *)darwinSamplerWithLodMin:(float)lodMin max:(float)lodMax
+{
+	if (lodMin == _desc.lod_min_clamp && lodMax == _desc.lod_max_clamp) {
+		return _darwinSampler;
+	}
+	uint32_t minBits = 0, maxBits = 0;
+	memcpy(&minBits, &lodMin, sizeof(minBits));
+	memcpy(&maxBits, &lodMax, sizeof(maxBits));
+	NSNumber *key = [NSNumber numberWithUnsignedLongLong:((uint64_t)minBits << 32) | (uint64_t)maxBits];
+	@synchronized (self) {
+		NSValue *hit = [_lodCache objectForKey:key];
+		if (hit != nil) return (arcturus_engine_sampler *)[hit pointerValue];
+		struct arcturus_engine_sampler_desc d = _desc;
+		d.lod_min_clamp = lodMin;
+		d.lod_max_clamp = lodMax;
+		ArcturusDevice *dev = (ArcturusDevice *)[self device];
+		arcturus_engine_sampler *s = dev != nil ? arcturus_engine_sampler_new([dev darwinDevice], &d) : NULL;
+		if (s == NULL) return _darwinSampler;
+		if (_lodCache == nil) _lodCache = [[NSMutableDictionary alloc] init];
+		[_lodCache setObject:[NSValue valueWithPointer:s] forKey:key];
+		return s;
+	}
+}
 
 /* The base's -gpuResourceID is -gpuHandle is -uniqueIdentifier, and the last is a nil-stub: a sampler would have
  * gpuResourceID 0, which an argument-buffer encoder would write as a handle. uniqueIdentifier is answered from the
@@ -6721,10 +6808,13 @@ HM_REFUSES_OUT_LOUD
 		}
 	}
 	_device = [device retain];
+	pthread_mutex_init(&_enqLock, NULL);
+	_enqList = [[NSMutableArray alloc] init];
 	HM_ONCE("a command queue takes %lu command buffers at a time (maxCommandBufferCount); each one waits on the queue's "
 		"semaphore in -[_MTLCommandBuffer initWithQueue:...], and this plug-in gives the slot back when the buffer "
 		"completes%s\n", (unsigned long)[self maxCommandBufferCount],
 		hm_queue_semaphore(self) != nil ? "" : ", EXCEPT that the semaphore was not found and it cannot");
+	arcturus_engine_queue_set_timestamps(_queue, 1);
 	return self;
 }
 
@@ -6733,6 +6823,8 @@ HM_REFUSES_OUT_LOUD
 	if (_queue != NULL) {
 		arcturus_engine_queue_free(_queue);
 	}
+	[_enqList release];
+	pthread_mutex_destroy(&_enqLock);
 	[_device release];
 	[_completionQueue release];   /* only the plug-in's own copy; Apple's ivar is -[_MTLCommandQueue dealloc]'s */
 	if (_deferred != NULL) {
@@ -6857,11 +6949,94 @@ HM_REFUSES_OUT_LOUD
 	});
 }
 
-@end
+- (void)darwinDrainEnqueuedLocked
+{
+	for (;;) {
+		ArcturusCommandBuffer *head = nil;
+		if ([_enqList count] != 0) {
+			ArcturusCommandBuffer *cand = (ArcturusCommandBuffer *)[[_enqList objectAtIndex:0] nonretainedObjectValue];
+			if ([cand darwinIsEnqReady]) {
+				head = cand;   /* already retained by darwinCommitBuffer: */
+				[_enqList removeObjectAtIndex:0];
+			}
+		}
+		if (head == nil) {
+			_enqDraining = NO;
+			pthread_mutex_unlock(&_enqLock);
+			return;
+		}
+		pthread_mutex_unlock(&_enqLock);
+		[head darwinSubmitCommitted];
+		[head release];
+		pthread_mutex_lock(&_enqLock);
+	}
+}
 
-/* ============================================================================================================
- * The command buffer: arcturus-engine's, with Metal's handlers and slot bookkeeping around it
- * ============================================================================================================ */
+- (void)darwinEnqueueBuffer:(id)obj
+{
+	ArcturusCommandBuffer *cb = (ArcturusCommandBuffer *)obj;
+	pthread_mutex_lock(&_enqLock);
+	if (![cb darwinIsEnqueued] && ![cb darwinIsEnqReady]) {
+		[cb darwinMarkEnqueued];
+		arcturus_engine_cb_enqueue([cb darwinCommandBuffer]);
+		[_enqList addObject:[NSValue valueWithNonretainedObject:cb]];
+	}
+	pthread_mutex_unlock(&_enqLock);
+}
+
+- (void)darwinCancelEnqueued:(id)obj
+{
+	ArcturusCommandBuffer *cb = (ArcturusCommandBuffer *)obj;
+	pthread_mutex_lock(&_enqLock);
+	for (NSUInteger i = 0; i < [_enqList count]; i++) {
+		if ([[_enqList objectAtIndex:i] nonretainedObjectValue] == cb) {
+			[_enqList removeObjectAtIndex:i];
+			break;
+		}
+	}
+	if (!_enqDraining) {
+		_enqDraining = YES;
+		[self darwinDrainEnqueuedLocked];
+		return;
+	}
+	pthread_mutex_unlock(&_enqLock);
+}
+
+- (void)darwinCommitBuffer:(id)obj
+{
+	ArcturusCommandBuffer *cb = (ArcturusCommandBuffer *)obj;
+	pthread_mutex_lock(&_enqLock);
+	[cb darwinMarkEnqReady];
+	/* fast path: no enqueued buffers waiting ahead and nobody draining */
+	if (![cb darwinIsEnqueued] && [_enqList count] == 0 && !_enqDraining) {
+		_enqDraining = YES;
+		pthread_mutex_unlock(&_enqLock);
+		[cb darwinSubmitCommitted];
+		pthread_mutex_lock(&_enqLock);
+		[self darwinDrainEnqueuedLocked];
+		return;
+	}
+	/* otherwise keep cb alive in _enqList (appending if not already enqueued) and drain in FIFO order */
+	if (![cb darwinIsEnqueued]) {
+		[cb darwinMarkEnqueued];
+		[_enqList addObject:[NSValue valueWithNonretainedObject:cb]];
+	}
+	[cb retain];
+	const BOOL atHead = [_enqList count] != 0 && [[_enqList objectAtIndex:0] nonretainedObjectValue] == cb;
+	if (!atHead || _enqDraining) {
+		/* parked behind an earlier uncommitted enqueued buffer (or another thread draining):
+		 * ensure waitUntilScheduled/waitUntilCompleted block until this buffer is submitted */
+		[cb darwinEnsureSentSemaphore];
+	}
+	if (_enqDraining) {
+		pthread_mutex_unlock(&_enqLock);
+		return;
+	}
+	_enqDraining = YES;
+	[self darwinDrainEnqueuedLocked];
+}
+
+@end
 
 /*
  * Small bytes for a stage -- -setVertexBytes:, -setFragmentBytes:, -setBytes:, the path renderer's cut rectangles -- in
@@ -7176,6 +7351,7 @@ hm_touch_lat_on(void)
 	}
 	if (_cb != NULL) {
 		arcturus_engine_cb_skip_refused(_cb, !hm_strict());
+		arcturus_engine_cb_set_zero_missing_ubos(_cb, 1);
 		arcturus_engine_cb_set_profile(_cb, hm_fps_on());
 		arcturus_engine_cb_set_gmem(_cb, hm_gmem_on() || hm_gmem_draws() != 0);
 		arcturus_engine_cb_set_gmem_min_draws(_cb, hm_gmem_draws());
@@ -7235,6 +7411,9 @@ hm_touch_lat_on(void)
 
 - (void)dealloc
 {
+	if (_enqueued && !_committed) {
+		[_queue darwinCancelEnqueued:self];
+	}
 	[self darwinPaySlot];
 	if (_cb != NULL) {
 		arcturus_engine_cb_free(_cb);   /* one in flight is waited for inside; one completed is not */
@@ -7258,6 +7437,14 @@ hm_touch_lat_on(void)
 }
 
 - (arcturus_engine_cb *)darwinCommandBuffer { return _cb; }
+- (BOOL)darwinIsEnqueued { return _enqueued; }
+- (void)darwinMarkEnqueued { _enqueued = YES; }
+- (BOOL)darwinIsEnqReady { return _enqReady; }
+- (void)darwinMarkEnqReady { _enqReady = YES; }
+- (void)darwinEnsureSentSemaphore
+{
+	if (_sent == NULL) _sent = dispatch_semaphore_create(0);
+}
 
 - (id)device               { return [_queue device]; }
 - (id)commandQueue         { return _queue; }
@@ -7266,7 +7453,15 @@ hm_touch_lat_on(void)
 
 /* Metal's own numbers, which arcturus_engine_status copies: not enqueued 0, enqueued 1, committed 2, scheduled 3,
  * completed 4, error 5 */
-- (MTLCommandBufferStatus)status { return (MTLCommandBufferStatus)arcturus_engine_cb_status(_cb); }
+- (MTLCommandBufferStatus)status
+{
+	MTLCommandBufferStatus s = (MTLCommandBufferStatus)arcturus_engine_cb_status(_cb);
+
+	if (s < MTLCommandBufferStatusCommitted && _committed) {
+		return MTLCommandBufferStatusCommitted;
+	}
+	return s;
+}
 
 /* The status and the sentence are read before the lock is taken: with deferred recording they wait for the commit
  * still queued on the recording thread, and a commit that fails there completes the buffer on that thread, where
@@ -7295,14 +7490,26 @@ hm_touch_lat_on(void)
 	return nil;
 }
 
-/* The times Metal reports: the start is when the work was committed (host clock), the end that plus what the GPU
- * says it took (arcturus_engine_cb_gpu_nanoseconds: commit to fence). The kernel's times are the same two numbers --
- * there is no separate kernel scheduler clock to read on this port. */
-- (CFTimeInterval)GPUStartTime    { return _committedAt; }
+/* The times Metal reports: kernelStartTime at commit, kernelEndTime once submitted to the kernel,
+ * GPUStartTime / GPUEndTime from hardware CP_ALWAYS_ON_COUNTER ticks anchored to host seconds (non-overlapping across
+ * consecutive command buffers on the ring). */
+- (CFTimeInterval)kernelStartTime { return _committedAt; }
+- (CFTimeInterval)kernelEndTime   { return _scheduledAt > 0.0 ? _scheduledAt : _committedAt; }
+- (CFTimeInterval)GPUStartTime
+{
+	if (_gpuStartAt > 0.0) return _gpuStartAt;
+	return _scheduledAt > 0.0 ? _scheduledAt : _committedAt;
+}
 - (double)darwinCreatedAt         { return _createdAt; }
-- (CFTimeInterval)GPUEndTime      { return _committedAt + (double)arcturus_engine_cb_gpu_nanoseconds(_cb) / 1e9; }
-- (CFTimeInterval)kernelStartTime { return [self GPUStartTime]; }
-- (CFTimeInterval)kernelEndTime   { return [self GPUEndTime]; }
+- (CFTimeInterval)GPUEndTime
+{
+	if (_gpuEndAt > 0.0) return _gpuEndAt >= _gpuStartAt ? _gpuEndAt : _gpuStartAt;
+	const double start = [self GPUStartTime];
+	if (start <= 0.0) return 0.0;
+	const double gpuEnd = _committedAt + fmax(0.0, (double)arcturus_engine_cb_gpu_nanoseconds(_cb) / 1e9);
+	const double end = _completedAt > 0.0 ? fmax(_completedAt, gpuEnd) : gpuEnd;
+	return end >= start ? end : start;
+}
 
 /* --- the encoders --- */
 
@@ -7455,9 +7662,13 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct arcturus_engine_render_pa
 	}
 	depth = [[d depthAttachment] texture];
 	stencil = [[d stencilAttachment] texture];
-	if (stencil != nil && stencil != depth) {
-		snprintf(why, size, "a stencil attachment (%s) that is not the depth attachment's texture; the stencil served is the S8 "
-			 "plane of the one Depth32Float_Stencil8 texture both name", class_getName(object_getClass(stencil)));
+	if (stencil != nil && ![stencil isKindOfClass:[ArcturusTexture class]]) {
+		snprintf(why, size, "the stencil attachment is a %s, not a texture of this device", class_getName(object_getClass(stencil)));
+		return NO;
+	}
+	if (stencil != nil && stencil != depth && [(id<MTLTexture>)stencil pixelFormat] != MTLPixelFormatStencil8) {
+		snprintf(why, size, "a stencil attachment (%s, format %lu) that is neither Stencil8 nor the depth attachment's Depth32Float_Stencil8 texture",
+			 class_getName(object_getClass(stencil)), (unsigned long)[(id<MTLTexture>)stencil pixelFormat]);
 		return NO;
 	}
 	if (depth != nil && ![depth isKindOfClass:[ArcturusTexture class]]) {
@@ -7492,9 +7703,9 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct arcturus_engine_render_pa
 	}
 	/* Unknown (4) is Metal's "decided later by -setColorStoreAction:"; until then it is a store, which is what sysmem does
 	 * anyway: the RB writes the memory as it draws, there is no tile to store from */
-	if (t0 == nil && depth == nil && pass->more[0].texture == NULL && pass->more[1].texture == NULL && pass->more[2].texture == NULL &&
+	if (t0 == nil && depth == nil && stencil == nil && pass->more[0].texture == NULL && pass->more[1].texture == NULL && pass->more[2].texture == NULL &&
 	    pass->more[3].texture == NULL && pass->more[4].texture == NULL && pass->more[5].texture == NULL && pass->more[6].texture == NULL) {
-		snprintf(why, size, "the pass has no attachment at all (no colour texture, no depth); nothing to draw into");
+		snprintf(why, size, "the pass has no attachment at all (no colour texture, no depth, no stencil); nothing to draw into");
 		return NO;
 	}
 	pass->color0 = t0 != nil ? [(ArcturusTexture *)t0 darwinTexture] : NULL;
@@ -7749,8 +7960,7 @@ hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
  * that is the one case where the order an application asked for is not the order it gets. */
 - (void)enqueue
 {
-	HM_ONCE("a command buffer was enqueued; this plug-in runs command buffers in the order they are COMMITTED, so a "
-		"place reserved by enqueue is not kept\n");
+	[_queue darwinEnqueueBuffer:self];
 }
 
 /*
@@ -8734,7 +8944,6 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 - (void)commit
 {
 	HM_MAIN_TIMED("commit");
-	BOOL met = YES;
 
 	if (_committed) {
 		HM_ONCE("a command buffer was committed twice; ArcturusEngine ignores duplicate commits\n");
@@ -8743,8 +8952,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	@synchronized (self) {
 		_committed = YES;
 	}
-	const BOOL trackCommitTime = hm_fps_on() || hm_timeline_on() || hm_touch_lat_on() || hm_canary_on();
-	_committedAt = trackCommitTime ? hm_now() : 0.0;
+	_committedAt = hm_now();
 	if (hm_canary_on()) {
 		/* (metal_canary: registers a draw's other words wrote that its static group holds -- appendGrouped's invariant, 0) */
 		/* (and kGmemVerifyStatics, on with the canary: draws whose static group held other words than their own) */
@@ -8772,6 +8980,13 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	for (ArcturusTexture *t in _turned) {
 		[t darwinTurnInto:_cb];
 	}
+	[_queue darwinCommitBuffer:self];
+}
+
+- (void)darwinSubmitCommitted
+{
+	BOOL met = YES;
+
 	[self retain];
 	for (NSArray *w in _waits) {
 		met = met && [[w objectAtIndex:0] darwinReached:[[w objectAtIndex:1] unsignedLongLongValue]];
@@ -8783,7 +8998,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		/* held: committed to the GPU from the queue's own serial queue once every value it waits for has come */
 		NSArray *waits = [_waits copy];
 
-		_sent = dispatch_semaphore_create(0);
+		[self darwinEnsureSentSemaphore];
 		_wasHeld = YES;
 		[self retain];
 		const double heldAt = hm_now();
@@ -8807,8 +9022,9 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 			}
 			[waits release];
 			arcturus_engine_cb_commit(_cb, hm_completed, self);
-			dispatch_semaphore_signal(_sent);
+			_scheduledAt = fmax(_committedAt, hm_now());
 			[self darwinDeliverScheduled];
+			dispatch_semaphore_signal(_sent);
 			[self release];
 		}];
 		return;
@@ -8817,6 +9033,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		const double began = hm_fps_on() ? hm_now() : 0.0;
 
 		arcturus_engine_cb_commit(_cb, hm_completed, self);
+		_scheduledAt = fmax(_committedAt, hm_now());
 		if (began != 0.0) hm_fps_commit(hm_now() - began);
 	}
 	if (_canaryCount != 0) {
@@ -8881,6 +9098,9 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		}
 	}
 	[self darwinDeliverScheduled];
+	if (_sent != NULL) {
+		dispatch_semaphore_signal(_sent);
+	}
 }
 
 /* abstract in _MTLCommandBuffer (its body is doesNotRecognizeSelector:), so inheriting it aborts. The deadline is
@@ -8965,7 +9185,9 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		[scheduled release];
 		return;
 	}
-	if (hm_sched_old()) {
+	static int deferRec = -1;
+	if (deferRec < 0) deferRec = hm_boot_arg_set("metal_defer=1") ? 1 : 0;
+	if (hm_sched_old() || deferRec == 0) {
 		for (id handler in scheduled) {
 			[self darwinDeliver:(MTLCommandBufferHandler)handler];
 		}
@@ -8988,7 +9210,30 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 - (void)darwinCompletedNow
 {
 	NSArray *completed;
+	const double now = hm_now();
 
+	_completedAt = fmax(_scheduledAt > 0.0 ? _scheduledAt : _committedAt, now);
+	{
+		uint64_t tStart = 0, tEnd = 0;
+		arcturus_engine_cb_gpu_ticks(_cb, &tStart, &tEnd);
+		if (tStart != 0 && tEnd >= tStart) {
+			static pthread_mutex_t clkLock = PTHREAD_MUTEX_INITIALIZER;
+			static BOOL clkHas = NO;
+			static double clkOffset = 0.0, clkLastEnd = 0.0;
+			const double sSec = (double)tStart / 19200000.0;
+			const double eSec = (double)tEnd / 19200000.0;
+			pthread_mutex_lock(&clkLock);
+			if (!clkHas || (eSec + clkOffset > now + 0.002 && (sSec - clkLastEnd) > 0.01)) {
+				clkOffset = now - eSec;
+				clkHas = YES;
+			}
+			clkLastEnd = eSec;
+			const double off = clkOffset;
+			pthread_mutex_unlock(&clkLock);
+			_gpuStartAt = sSec + off;
+			_gpuEndAt = eSec + off;
+		}
+	}
 	if (hm_canary_on() && _commitSeq != 0) {
 		uint64_t max = __atomic_load_n(&hm_completed_max_seq, __ATOMIC_RELAXED);
 		if (_commitSeq < max) {
@@ -9339,9 +9584,37 @@ hm_blit_texture(arcturus_engine_cb *cb, id object, const char *what)
 		arcturus_engine_cb_refuse(cb, why);
 		return;
 	}
-	if (arcturus_engine_cb_blit(cb, from, (unsigned)sourceLevel, (unsigned)sourceOrigin.x, (unsigned)sourceOrigin.y, (unsigned)sourceSize.width,
-				 (unsigned)sourceSize.height, to, (unsigned)destinationLevel, (unsigned)destinationOrigin.x,
-				 (unsigned)destinationOrigin.y, (unsigned)sourceSize.width, (unsigned)sourceSize.height, 0) != 0) {
+	const unsigned srcFmt = arcturus_engine_texture_format(from);
+	const unsigned dstFmt = arcturus_engine_texture_format(to);
+	int rc = 0;
+	if (srcFmt == MTLPixelFormatDepth32Float_Stencil8 && dstFmt == MTLPixelFormatDepth32Float_Stencil8) {
+		rc = arcturus_engine_cb_blit_aspect(cb, from, (unsigned)sourceLevel, (unsigned)sourceOrigin.x, (unsigned)sourceOrigin.y,
+						    (unsigned)sourceSize.width, (unsigned)sourceSize.height, to, (unsigned)destinationLevel,
+						    (unsigned)destinationOrigin.x, (unsigned)destinationOrigin.y, (unsigned)sourceSize.width,
+						    (unsigned)sourceSize.height, 0, 1);
+		if (rc == 0 && sourceLevel == 0 && destinationLevel == 0) {
+			rc = arcturus_engine_cb_blit_aspect(cb, from, 0, (unsigned)sourceOrigin.x, (unsigned)sourceOrigin.y,
+							    (unsigned)sourceSize.width, (unsigned)sourceSize.height, to, 0,
+							    (unsigned)destinationOrigin.x, (unsigned)destinationOrigin.y, (unsigned)sourceSize.width,
+							    (unsigned)sourceSize.height, 0, 2);
+		}
+	} else if (srcFmt == MTLPixelFormatDepth32Float || dstFmt == MTLPixelFormatDepth32Float) {
+		rc = arcturus_engine_cb_blit_aspect(cb, from, (unsigned)sourceLevel, (unsigned)sourceOrigin.x, (unsigned)sourceOrigin.y,
+						    (unsigned)sourceSize.width, (unsigned)sourceSize.height, to, (unsigned)destinationLevel,
+						    (unsigned)destinationOrigin.x, (unsigned)destinationOrigin.y, (unsigned)sourceSize.width,
+						    (unsigned)sourceSize.height, 0, 1);
+	} else if (srcFmt == MTLPixelFormatStencil8 || dstFmt == MTLPixelFormatStencil8) {
+		rc = arcturus_engine_cb_blit_aspect(cb, from, (unsigned)sourceLevel, (unsigned)sourceOrigin.x, (unsigned)sourceOrigin.y,
+						    (unsigned)sourceSize.width, (unsigned)sourceSize.height, to, (unsigned)destinationLevel,
+						    (unsigned)destinationOrigin.x, (unsigned)destinationOrigin.y, (unsigned)sourceSize.width,
+						    (unsigned)sourceSize.height, 0, 2);
+	} else {
+		rc = arcturus_engine_cb_blit(cb, from, (unsigned)sourceLevel, (unsigned)sourceOrigin.x, (unsigned)sourceOrigin.y,
+					     (unsigned)sourceSize.width, (unsigned)sourceSize.height, to, (unsigned)destinationLevel,
+					     (unsigned)destinationOrigin.x, (unsigned)destinationOrigin.y, (unsigned)sourceSize.width,
+					     (unsigned)sourceSize.height, 0);
+	}
+	if (rc != 0) {
 		/* the buffer ends in error; what was asked, for telling a copy of a texture onto itself from two textures that
 		 * share their memory */
 		hm_print("refused: a texture copy: %s (%s texture %p, level %lu, %lux%lu at (%lu, %lu), into %p level %lu at (%lu, %lu))\n",
@@ -9398,8 +9671,8 @@ hm_blit_texture(arcturus_engine_cb *cb, id object, const char *what)
  * buffer, through a staging buffer laid out that way -- sokol-gfx uploads a 320-byte-wide picture from wherever its
  * staging ring puts it. The command buffer keeps every buffer and texture it names, so the handles go at once. */
 static arcturus_engine_texture *
-hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arcturus_engine_buffer *buffer, uint64_t offset,
-		uint64_t bytesPerRow, arcturus_engine_texture *like, MTLSize size, arcturus_engine_buffer **staging, uint64_t *stagedPitch)
+hm_rows_texture_fmt(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arcturus_engine_buffer *buffer, uint64_t offset,
+		    uint64_t bytesPerRow, unsigned pixelFormat, MTLSize size, arcturus_engine_buffer **staging, uint64_t *stagedPitch)
 {
 	arcturus_engine_texture *rows;
 
@@ -9413,30 +9686,129 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 		}
 		offset = 0;
 	}
-	rows = arcturus_engine_texture_new_buffer(*staging != NULL ? *staging : buffer, MTLTextureType2D, arcturus_engine_texture_format(like),
+	rows = arcturus_engine_texture_new_buffer(*staging != NULL ? *staging : buffer, MTLTextureType2D, pixelFormat,
 					       (unsigned)size.width, (unsigned)size.height, 1 | 2 | 4, offset, *stagedPitch);
 	(void)cb;
 	return rows;
 }
 
-/* the same copy with blit options: MTLBlitOptionNone is the copy above; the others (a depth or stencil plane of a
- * combined format, PVRTC rows) are layouts this device does not have, refused by name */
+static BOOL
+hm_blit_aspect_of(unsigned texFmt, MTLBlitOption options, unsigned *aspectOut, unsigned *rowFmtOut, unsigned *rowBppOut, char *why, size_t whySize)
+{
+	if (options == MTLBlitOptionDepthFromDepthStencil) {
+		if (texFmt != MTLPixelFormatDepth32Float_Stencil8 && texFmt != MTLPixelFormatDepth32Float) {
+			snprintf(why, whySize, "MTLBlitOptionDepthFromDepthStencil on pixel format %u", texFmt);
+			return NO;
+		}
+		*aspectOut = 1;
+		*rowFmtOut = MTLPixelFormatR32Float;
+		*rowBppOut = 4;
+		return YES;
+	}
+	if (options == MTLBlitOptionStencilFromDepthStencil) {
+		if (texFmt != MTLPixelFormatDepth32Float_Stencil8 && texFmt != MTLPixelFormatStencil8) {
+			snprintf(why, whySize, "MTLBlitOptionStencilFromDepthStencil on pixel format %u", texFmt);
+			return NO;
+		}
+		*aspectOut = 2;
+		*rowFmtOut = MTLPixelFormatR8Uint;
+		*rowBppOut = 1;
+		return YES;
+	}
+	if (options != MTLBlitOptionNone) {
+		snprintf(why, whySize, "blit options %#lx: only None, DepthFromDepthStencil and StencilFromDepthStencil are served", (unsigned long)options);
+		return NO;
+	}
+	if (texFmt == MTLPixelFormatDepth32Float) {
+		*aspectOut = 1;
+		*rowFmtOut = MTLPixelFormatR32Float;
+		*rowBppOut = 4;
+		return YES;
+	}
+	if (texFmt == MTLPixelFormatStencil8) {
+		*aspectOut = 2;
+		*rowFmtOut = MTLPixelFormatR8Uint;
+		*rowBppOut = 1;
+		return YES;
+	}
+	*aspectOut = 0;
+	*rowFmtOut = texFmt;
+	*rowBppOut = 0;
+	return YES;
+}
+
 - (void)copyFromBuffer:(id)sourceBuffer sourceOffset:(NSUInteger)sourceOffset sourceBytesPerRow:(NSUInteger)sourceBytesPerRow
    sourceBytesPerImage:(NSUInteger)sourceBytesPerImage sourceSize:(MTLSize)sourceSize toTexture:(id)destinationTexture
       destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel
      destinationOrigin:(MTLOrigin)destinationOrigin options:(MTLBlitOption)options
 {
-	if (options != MTLBlitOptionNone) {
-		char why[120];
+	arcturus_engine_cb *cb = [_commandBuffer darwinCommandBuffer];
+	arcturus_engine_buffer *from = hm_buffer_of(self, sourceBuffer, "source");
+	arcturus_engine_texture *to = from != NULL ? hm_blit_texture(cb, destinationTexture, "destination") : NULL;
+	arcturus_engine_buffer *staging;
+	arcturus_engine_texture *rows;
+	uint64_t pitch;
+	int failed = 0;
 
-		snprintf(why, sizeof(why), "a buffer-to-texture copy with blit options %#lx: only MTLBlitOptionNone is served", (unsigned long)options);
-		hm_print("refused: %s\n", why);
-		arcturus_engine_cb_refuse([_commandBuffer darwinCommandBuffer], why);
+	if (from == NULL) {
+		arcturus_engine_cb_refuse(cb, "a buffer-to-texture copy named a buffer that is not this device's");
 		return;
 	}
-	[self copyFromBuffer:sourceBuffer sourceOffset:sourceOffset sourceBytesPerRow:sourceBytesPerRow sourceBytesPerImage:sourceBytesPerImage
-		  sourceSize:sourceSize toTexture:destinationTexture destinationSlice:destinationSlice destinationLevel:destinationLevel
-	   destinationOrigin:destinationOrigin];
+	if (to == NULL) {
+		return;
+	}
+	unsigned aspect = 0, rowFmt = arcturus_engine_texture_format(to), rowBpp = 0;
+	char optWhy[160];
+	if (!hm_blit_aspect_of(arcturus_engine_texture_format(to), options, &aspect, &rowFmt, &rowBpp, optWhy, sizeof(optWhy))) {
+		hm_print("refused: a buffer-to-texture copy: %s\n", optWhy);
+		arcturus_engine_cb_refuse(cb, optWhy);
+		return;
+	}
+	if (aspect == 0) {
+		[self copyFromBuffer:sourceBuffer sourceOffset:sourceOffset sourceBytesPerRow:sourceBytesPerRow sourceBytesPerImage:sourceBytesPerImage
+			  sourceSize:sourceSize toTexture:destinationTexture destinationSlice:destinationSlice destinationLevel:destinationLevel
+		   destinationOrigin:destinationOrigin];
+		return;
+	}
+	if (destinationSlice != 0 || destinationOrigin.z != 0 || sourceSize.depth != 1 || sourceSize.width == 0 || sourceSize.height == 0) {
+		hm_print("refused: a depth/stencil buffer-to-texture copy of %lux%lux%lu slice %lu\n",
+			 (unsigned long)sourceSize.width, (unsigned long)sourceSize.height, (unsigned long)sourceSize.depth, (unsigned long)destinationSlice);
+		arcturus_engine_cb_refuse(cb, "a depth/stencil buffer-to-texture copy expects one 2D slice");
+		return;
+	}
+	rows = hm_rows_texture_fmt(self, cb, from, sourceOffset, sourceBytesPerRow, rowFmt, sourceSize, &staging, &pitch);
+	if (rows == NULL) {
+		hm_print("refused: a depth/stencil buffer-to-texture copy: %s\n", arcturus_engine_error());
+		arcturus_engine_cb_refuse(cb, "a buffer-to-texture copy's rows could not be made a texture");
+		if (staging != NULL) arcturus_engine_buffer_free(staging);
+		return;
+	}
+	if (staging != NULL) {
+		uint64_t length = arcturus_engine_buffer_length(from);
+		for (NSUInteger y = 0; y < sourceSize.height && !failed; y++) {
+			uint64_t at = sourceOffset + (uint64_t)y * sourceBytesPerRow;
+			uint64_t n = at < length ? MIN((uint64_t)sourceBytesPerRow, length - at) : 0;
+			failed = arcturus_engine_cb_copy(cb, from, at, staging, (uint64_t)y * pitch, n) != 0;
+		}
+	}
+	if (!failed) {
+		failed = arcturus_engine_cb_blit_aspect(cb, rows, 0, 0, 0, (unsigned)sourceSize.width, (unsigned)sourceSize.height, to,
+							(unsigned)destinationLevel, (unsigned)destinationOrigin.x, (unsigned)destinationOrigin.y,
+							(unsigned)sourceSize.width, (unsigned)sourceSize.height, 0, aspect) != 0;
+	}
+	if (failed) {
+		hm_print("refused: a depth/stencil buffer-to-texture copy of %lux%lu: %s\n",
+			 (unsigned long)sourceSize.width, (unsigned long)sourceSize.height, arcturus_engine_error());
+	}
+	arcturus_engine_texture_free(rows);
+	if (staging != NULL) arcturus_engine_buffer_free(staging);
+}
+
+static arcturus_engine_texture *
+hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arcturus_engine_buffer *buffer, uint64_t offset,
+		uint64_t bytesPerRow, arcturus_engine_texture *like, MTLSize size, arcturus_engine_buffer **staging, uint64_t *stagedPitch)
+{
+	return hm_rows_texture_fmt(self, cb, buffer, offset, bytesPerRow, arcturus_engine_texture_format(like), size, staging, stagedPitch);
 }
 
 - (void)copyFromBuffer:(id)sourceBuffer sourceOffset:(NSUInteger)sourceOffset sourceBytesPerRow:(NSUInteger)sourceBytesPerRow
@@ -9562,6 +9934,16 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
       destinationOffset:(NSUInteger)destinationOffset destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
     destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 {
+	[self copyFromTexture:sourceTexture sourceSlice:sourceSlice sourceLevel:sourceLevel sourceOrigin:sourceOrigin sourceSize:sourceSize
+		     toBuffer:destinationBuffer destinationOffset:destinationOffset destinationBytesPerRow:destinationBytesPerRow
+	     destinationBytesPerImage:destinationBytesPerImage options:MTLBlitOptionNone];
+}
+
+- (void)copyFromTexture:(id)sourceTexture sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel
+	   sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize toBuffer:(id)destinationBuffer
+      destinationOffset:(NSUInteger)destinationOffset destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
+    destinationBytesPerImage:(NSUInteger)destinationBytesPerImage options:(MTLBlitOption)options
+{
 	arcturus_engine_cb *cb = [_commandBuffer darwinCommandBuffer];
 	arcturus_engine_texture *from = hm_blit_texture(cb, sourceTexture, "source");
 	arcturus_engine_buffer *to = from != NULL ? hm_buffer_of(self, destinationBuffer, "destination") : NULL;
@@ -9578,6 +9960,13 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 		arcturus_engine_cb_refuse(cb, "a texture-to-buffer copy named a buffer that is not this device's");
 		return;
 	}
+	unsigned aspect = 0, rowFmt = arcturus_engine_texture_format(from), rowBpp = 0;
+	char optWhy[160];
+	if (!hm_blit_aspect_of(arcturus_engine_texture_format(from), options, &aspect, &rowFmt, &rowBpp, optWhy, sizeof(optWhy))) {
+		hm_print("refused: a texture-to-buffer copy: %s\n", optWhy);
+		arcturus_engine_cb_refuse(cb, optWhy);
+		return;
+	}
 	if (sourceSlice != 0 || sourceOrigin.z != 0 || sourceSize.depth != 1 || sourceSize.width == 0 || sourceSize.height == 0) {
 		char why[160];
 
@@ -9588,7 +9977,7 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 		arcturus_engine_cb_refuse(cb, why);
 		return;
 	}
-	rows = hm_rows_texture(self, cb, to, destinationOffset, destinationBytesPerRow, from, sourceSize, &staging, &pitch);
+	rows = hm_rows_texture_fmt(self, cb, to, destinationOffset, destinationBytesPerRow, rowFmt, sourceSize, &staging, &pitch);
 	if (rows == NULL) {
 		hm_print("refused: a texture-to-buffer copy of %lux%lu to offset %lu, %lu bytes a row: %s\n", (unsigned long)sourceSize.width,
 			 (unsigned long)sourceSize.height, (unsigned long)destinationOffset, (unsigned long)destinationBytesPerRow, arcturus_engine_error());
@@ -9598,14 +9987,21 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 		}
 		return;
 	}
-	failed = arcturus_engine_cb_blit(cb, from, (unsigned)sourceLevel, (unsigned)sourceOrigin.x, (unsigned)sourceOrigin.y,
-				      (unsigned)sourceSize.width, (unsigned)sourceSize.height, rows, 0, 0, 0, (unsigned)sourceSize.width,
-				      (unsigned)sourceSize.height, 0) != 0;
+	if (aspect != 0) {
+		failed = arcturus_engine_cb_blit_aspect(cb, from, (unsigned)sourceLevel, (unsigned)sourceOrigin.x, (unsigned)sourceOrigin.y,
+							(unsigned)sourceSize.width, (unsigned)sourceSize.height, rows, 0, 0, 0,
+							(unsigned)sourceSize.width, (unsigned)sourceSize.height, 0, aspect) != 0;
+	} else {
+		failed = arcturus_engine_cb_blit(cb, from, (unsigned)sourceLevel, (unsigned)sourceOrigin.x, (unsigned)sourceOrigin.y,
+					      (unsigned)sourceSize.width, (unsigned)sourceSize.height, rows, 0, 0, 0, (unsigned)sourceSize.width,
+					      (unsigned)sourceSize.height, 0) != 0;
+	}
 	if (staging != NULL) {
 		uint64_t length = arcturus_engine_buffer_length(to);
 
 		/* only the row's own bytes: what lies between rows in the destination is the caller's and is not written */
-		uint64_t rowBytes = (uint64_t)arcturus_engine_texture_bytes_per_pixel(from) * sourceSize.width;
+		uint64_t bpp = rowBpp != 0 ? (uint64_t)rowBpp : (uint64_t)arcturus_engine_texture_bytes_per_pixel(from);
+		uint64_t rowBytes = bpp * sourceSize.width;
 
 		for (NSUInteger y = 0; y < sourceSize.height && !failed; y++) {
 			uint64_t at = destinationOffset + (uint64_t)y * destinationBytesPerRow;
@@ -9822,7 +10218,7 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 	}
 }
 
-- (void)setSamplerState:(id)sampler atIndex:(NSUInteger)index
+- (void)darwinSetSampler:(id)sampler lodMin:(float)lodMin lodMax:(float)lodMax hasLod:(BOOL)hasLod atIndex:(NSUInteger)index
 {
 	if (index >= HM_MAX_SAMPLERS) {
 		hm_print("refused: sampler index %lu is past ArcturusEngine's table of %d\n", (unsigned long)index, HM_MAX_SAMPLERS);
@@ -9838,9 +10234,16 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 	[sampler retain];
 	[_samplers[index] release];
 	_samplers[index] = sampler;
+	_sampPtr[index] = sampler == nil ? NULL : hasLod ? [(ArcturusSamplerState *)sampler darwinSamplerWithLodMin:lodMin max:lodMax]
+							 : [(ArcturusSamplerState *)sampler darwinSampler];
 	if (sampler != nil && index + 1 > _highestSampler) {
 		_highestSampler = (unsigned)index + 1;
 	}
+}
+
+- (void)setSamplerState:(id)sampler atIndex:(NSUInteger)index
+{
+	[self darwinSetSampler:sampler lodMin:0.0f lodMax:0.0f hasLod:NO atIndex:index];
 }
 
 - (void)setSamplerStates:(const id *)samplers withRange:(NSRange)range
@@ -9850,19 +10253,9 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 	}
 }
 
-/* The LOD clamps narrow a sampler's range per binding; on this GPU they are TEX_SAMP_1's MIN_LOD/MAX_LOD (Mesa
- * fd6_texture.cc:285-286), which arcturus-engine computes once per sampler state and the C interface takes no per-binding
- * variant of yet. So the sampler is bound as made, and the clamps are applied only when they ask for nothing the default
- * does not already give: a minimum of 0 and a maximum at or beyond 1000 (Metal's FLT_MAX default, far past any level a
- * one-level texture has). Anything narrower is said once, not silently dropped. */
 - (void)setSamplerState:(id)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index
 {
-	if (!(lodMinClamp == 0.0f && lodMaxClamp >= 1000.0f)) {
-		HM_ONCE("a sampler was bound with LOD clamps %g..%g at index %lu; this plug-in binds the sampler as it was made and "
-			"does NOT apply per-binding clamps yet (the textures here have one level, which the clamps could only hide)\n",
-			(double)lodMinClamp, (double)lodMaxClamp, (unsigned long)index);
-	}
-	[self setSamplerState:sampler atIndex:index];
+	[self darwinSetSampler:sampler lodMin:lodMinClamp lodMax:lodMaxClamp hasLod:YES atIndex:index];
 }
 
 - (void)setSamplerStates:(const id *)samplers lodMinClamps:(const float *)lodMinClamps lodMaxClamps:(const float *)lodMaxClamps withRange:(NSRange)range
@@ -9900,11 +10293,11 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 
 - (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)threads
 {
-	[self darwinDispatch:groups indirect:nil offset:0 threads:threads];
+	[self darwinDispatch:groups indirect:nil offset:0 threads:threads byThreads:NO];
 }
 
-/* both dispatches: GROUPS, or (ARGS not nil) the counts three words at OFFSET of ARGS, read by the GPU as it runs */
-- (void)darwinDispatch:(MTLSize)groups indirect:(id)args offset:(NSUInteger)offset threads:(MTLSize)threads
+/* all dispatches: groups (byThreads NO), non-uniform thread grid (byThreads YES), or indirect buffer (args != nil) */
+- (void)darwinDispatch:(MTLSize)groups indirect:(id)args offset:(NSUInteger)offset threads:(MTLSize)threads byThreads:(BOOL)byThreads
 {
 	arcturus_engine_cb *cb = [_commandBuffer darwinCommandBuffer];
 	arcturus_engine_buffer *buffers[HM_MAX_BUFFERS];
@@ -9924,6 +10317,9 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 		arcturus_engine_cb_refuse(cb, _refused);
 		return;
 	}
+	if (byThreads && (g[0] == 0 || g[1] == 0 || g[2] == 0)) {
+		return;   /* Metal spec: zero-thread grid is a no-op */
+	}
 	for (unsigned i = 0; i < _highest; i++) {
 		buffers[i] = _buffers[i] != nil ? [_buffers[i] darwinBuffer] : NULL;
 		offsets[i] = _offsets[i];
@@ -9932,7 +10328,7 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 		textures[i] = _textures[i] != nil ? [_textures[i] darwinTexture] : NULL;
 	}
 	for (unsigned i = 0; i < _highestSampler; i++) {
-		samplers[i] = _samplers[i] != nil ? [_samplers[i] darwinSampler] : NULL;
+		samplers[i] = _sampPtr[i];
 	}
 	/* arcturus-engine judges the bindings against the kernel's own declaration (a missing buffer, texture or sampler, an
 	 * offset that is not a multiple of 4, a size the metadata contradicts, a texture whose format is not the kernel's
@@ -9948,40 +10344,36 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 		arcturus_engine_cb_refuse(cb, "an indirect dispatch's argument buffer from another device");
 		return;
 	}
-	if (args != nil ? arcturus_engine_cb_dispatch_indirect(cb, [_pipeline darwinKernel], [(ArcturusBuffer *)args darwinBuffer], (uint64_t)offset, t,
-							    buffers, offsets, _highest, textures, _highestTexture, samplers, _highestSampler) != 0
-			: arcturus_engine_cb_dispatch2(cb, [_pipeline darwinKernel], g, t, buffers, offsets, _highest, textures, _highestTexture,
-						    samplers, _highestSampler) != 0) {
-		hm_print("refused: a dispatch of %s over %ux%ux%u groups of %ux%ux%u with %u buffer, %u texture and %u sampler slots: %s\n",
-			 arcturus_engine_kernel_name([_pipeline darwinKernel]), g[0], g[1], g[2], t[0], t[1], t[2], _highest, _highestTexture,
-			 _highestSampler, arcturus_engine_error());
+	int rc;
+	if (args != nil) {
+		rc = arcturus_engine_cb_dispatch_indirect(cb, [_pipeline darwinKernel], [(ArcturusBuffer *)args darwinBuffer], (uint64_t)offset, t,
+							  buffers, offsets, _highest, textures, _highestTexture, samplers, _highestSampler);
+	} else if (byThreads) {
+		rc = arcturus_engine_cb_dispatch_threads(cb, [_pipeline darwinKernel], g, t, buffers, offsets, _highest, textures, _highestTexture,
+							 samplers, _highestSampler);
+	} else {
+		rc = arcturus_engine_cb_dispatch2(cb, [_pipeline darwinKernel], g, t, buffers, offsets, _highest, textures, _highestTexture,
+						  samplers, _highestSampler);
+	}
+	if (rc != 0) {
+		hm_print("refused: a dispatch of %s over %ux%ux%u %s of %ux%ux%u with %u buffer, %u texture and %u sampler slots: %s\n",
+			 arcturus_engine_kernel_name([_pipeline darwinKernel]), g[0], g[1], g[2], byThreads ? "threads" : "groups",
+			 t[0], t[1], t[2], _highest, _highestTexture, _highestSampler, arcturus_engine_error());
 		arcturus_engine_cb_refuse(cb, arcturus_engine_error());
 	}
 }
 
-/* Metal counts threads here and threadgroups above; a grid that does not divide evenly is refused rather than rounded,
- * because rounding would run threads the application did not ask for (arcturus-engine has no partial-group support) */
+/* Non-uniform threadgroup dispatch: exact sub-grid partitioning into 1..8 uniform sub-dispatches. */
 - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)size
 {
-	MTLSize groups;
-
-	if (size.width == 0 || size.height == 0 || size.depth == 0 || threads.width % size.width != 0 ||
-	    threads.height % size.height != 0 || threads.depth % size.depth != 0) {
-		hm_print("refused: %lux%lux%lu threads do not divide into groups of %lux%lux%lu; the command buffer is failed\n",
-			 (unsigned long)threads.width, (unsigned long)threads.height, (unsigned long)threads.depth,
-			 (unsigned long)size.width, (unsigned long)size.height, (unsigned long)size.depth);
-		arcturus_engine_cb_refuse([_commandBuffer darwinCommandBuffer], "a thread grid that does not divide into its threadgroups");
-		return;
-	}
-	groups = MTLSizeMake(threads.width / size.width, threads.height / size.height, threads.depth / size.depth);
-	[self dispatchThreadgroups:groups threadsPerThreadgroup:size];
+	[self darwinDispatch:threads indirect:nil offset:0 threads:size byThreads:YES];
 }
 
 /* An indirect dispatch reads its grid out of GPU memory as it runs (CP_EXEC_CS_INDIRECT): an earlier dispatch may
  * write it, so nothing here reads it; the core copies it where the kernel's own grid constants load from */
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id)buffer indirectBufferOffset:(NSUInteger)offset threadsPerThreadgroup:(MTLSize)size
 {
-	[self darwinDispatch:MTLSizeMake(0, 0, 0) indirect:buffer offset:offset threads:size];
+	[self darwinDispatch:MTLSizeMake(0, 0, 0) indirect:buffer offset:offset threads:size byThreads:NO];
 }
 
 /*
@@ -11184,7 +11576,7 @@ hm_prewarm_start(void)
 		*highest = (unsigned)index + 1;
 	}
 }
-- (void)darwinSetSampler:(id)sampler atIndex:(NSUInteger)index vertex:(BOOL)vertex
+- (void)darwinSetSampler:(id)sampler lodMin:(float)lodMin lodMax:(float)lodMax hasLod:(BOOL)hasLod atIndex:(NSUInteger)index vertex:(BOOL)vertex
 {
 	const char *stage = vertex ? "vertex" : "fragment";
 	if (index >= HM_MAX_SAMPLERS) {
@@ -11205,8 +11597,9 @@ hm_prewarm_start(void)
 		[sampler retain];
 		[table[index] release];
 		table[index] = sampler;
-		ptrs[index] = sampler != nil ? [(ArcturusSamplerState *)sampler darwinSampler] : NULL;
 	}
+	ptrs[index] = sampler == nil ? NULL : hasLod ? [(ArcturusSamplerState *)sampler darwinSamplerWithLodMin:lodMin max:lodMax]
+						     : [(ArcturusSamplerState *)sampler darwinSampler];
 	if (sampler != nil && index + 1 > *highest) {
 		*highest = (unsigned)index + 1;
 	}
@@ -11216,19 +11609,17 @@ hm_prewarm_start(void)
 }
 - (void)setVertexTexture:(id)texture atIndex:(NSUInteger)index           { [self darwinSetTexture:texture atIndex:index vertex:YES]; }
 - (void)setFragmentTexture:(id)texture atIndex:(NSUInteger)index         { [self darwinSetTexture:texture atIndex:index vertex:NO]; }
-- (void)setVertexSamplerState:(id)sampler atIndex:(NSUInteger)index      { [self darwinSetSampler:sampler atIndex:index vertex:YES]; }
-- (void)setFragmentSamplerState:(id)sampler atIndex:(NSUInteger)index    { [self darwinSetSampler:sampler atIndex:index vertex:NO]; }
+- (void)setVertexSamplerState:(id)sampler atIndex:(NSUInteger)index      { [self darwinSetSampler:sampler lodMin:0.0f lodMax:0.0f hasLod:NO atIndex:index vertex:YES]; }
+- (void)setFragmentSamplerState:(id)sampler atIndex:(NSUInteger)index    { [self darwinSetSampler:sampler lodMin:0.0f lodMax:0.0f hasLod:NO atIndex:index vertex:NO]; }
 
 - (void)setVertexSamplerState:(id)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index
 {
-	(void)lodMinClamp; (void)lodMaxClamp;
-	[self setVertexSamplerState:sampler atIndex:index];
+	[self darwinSetSampler:sampler lodMin:lodMinClamp lodMax:lodMaxClamp hasLod:YES atIndex:index vertex:YES];
 }
 
 - (void)setFragmentSamplerState:(id)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index
 {
-	(void)lodMinClamp; (void)lodMaxClamp;
-	[self setFragmentSamplerState:sampler atIndex:index];
+	[self darwinSetSampler:sampler lodMin:lodMinClamp lodMax:lodMaxClamp hasLod:YES atIndex:index vertex:NO];
 }
 
 - (void)setVertexTextures:(const id *)textures withRange:(NSRange)range
@@ -11261,14 +11652,16 @@ hm_prewarm_start(void)
 
 - (void)setVertexSamplerStates:(const id *)samplers lodMinClamps:(const float *)lodMinClamps lodMaxClamps:(const float *)lodMaxClamps withRange:(NSRange)range
 {
-	(void)lodMinClamps; (void)lodMaxClamps;
-	[self setVertexSamplerStates:samplers withRange:range];
+	for (NSUInteger i = 0; i < range.length; i++) {
+		[self setVertexSamplerState:samplers[i] lodMinClamp:lodMinClamps[i] lodMaxClamp:lodMaxClamps[i] atIndex:range.location + i];
+	}
 }
 
 - (void)setFragmentSamplerStates:(const id *)samplers lodMinClamps:(const float *)lodMinClamps lodMaxClamps:(const float *)lodMaxClamps withRange:(NSRange)range
 {
-	(void)lodMinClamps; (void)lodMaxClamps;
-	[self setFragmentSamplerStates:samplers withRange:range];
+	for (NSUInteger i = 0; i < range.length; i++) {
+		[self setFragmentSamplerState:samplers[i] lodMinClamp:lodMinClamps[i] lodMaxClamp:lodMaxClamps[i] atIndex:range.location + i];
+	}
 }
 
 /* The SPI that binds a texture and its sampler in one message (QuartzCore's image passes send it): the two public
@@ -11309,13 +11702,9 @@ hm_prewarm_start(void)
 	}
 }
 
-/* Clip is Metal's default and what GRAS_CL_CNTL has (near and far clip enabled); clamping is a bit nothing sets yet */
 - (void)setDepthClipMode:(MTLDepthClipMode)mode
 {
-	if (mode != MTLDepthClipModeClip) {
-		HM_ONCE("depth clip mode %lu (clamp) was set; step one clips, and without a depth attachment the difference is not visible\n",
-			(unsigned long)mode);
-	}
+	_pass.depth_clamp = (mode == MTLDepthClipModeClamp) ? 1u : 0u;
 }
 
 /* The depth test each later draw runs (nil: Metal's default, no test). A foreign object fails the next draw by name;
@@ -11361,17 +11750,18 @@ hm_prewarm_start(void)
 	}
 }
 
-/* the references each later draw compares against (Metal's are 32 bits; the plane is 8, and the test reads the low 8) */
+/* the references each later draw compares against (Metal's are 32 bits; clamped to the 8-bit stencil plane's 0..255) */
 - (void)setStencilReferenceValue:(uint32_t)value
 {
-	_pass.stencil_front_reference = value & 0xff;
-	_pass.stencil_back_reference = value & 0xff;
+	const unsigned clamped = value > 0xffu ? 0xffu : value;
+	_pass.stencil_front_reference = clamped;
+	_pass.stencil_back_reference = clamped;
 }
 
 - (void)setStencilFrontReferenceValue:(uint32_t)front backReferenceValue:(uint32_t)back
 {
-	_pass.stencil_front_reference = front & 0xff;
-	_pass.stencil_back_reference = back & 0xff;
+	_pass.stencil_front_reference = front > 0xffu ? 0xffu : front;
+	_pass.stencil_back_reference = back > 0xffu ? 0xffu : back;
 }
 
 /* the draws after this count into the pass's visibility result buffer at OFFSET (arcturus-engine checks the mode, the
@@ -12266,6 +12656,7 @@ HM_REFUSES_OUT_LOUD
 	arcturus_engine_cb *sub = arcturus_engine_cb_new([(ArcturusCommandQueue *)[_commandBuffer commandQueue] darwinQueue]);
 	if (sub != NULL) {
 		arcturus_engine_cb_skip_refused(sub, !hm_strict());
+		arcturus_engine_cb_set_zero_missing_ubos(sub, 1);
 	}
 
 	[_lock lock];

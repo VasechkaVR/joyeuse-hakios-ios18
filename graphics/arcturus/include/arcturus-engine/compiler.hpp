@@ -89,6 +89,8 @@ struct CompiledKernel {
     // the buffers whose bound addresses the kernel compares (two [[buffer]] arguments asked whether they are one): words
     // 8 + 2k, 9 + 2k of the same constant buffer, the address plus offset bound at runtimeAddressBindings[k]
     std::vector<uint32_t> runtimeAddressBindings;
+    // true when the kernel reads threads_per_grid or thread_position_in_grid via threadgroup_bases_ubo words 24..29
+    bool hasGridConstants = false;
 };
 
 // a vertex or fragment function compiled here (render.hpp's Stage), owning what its Stage points into

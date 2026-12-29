@@ -483,6 +483,7 @@ struct arcturus_engine_render_pass {
 	 * attachment's STORE_ACTION says whether its samples are kept besides (Store 1) or not (DontCare 0) */
 	arcturus_engine_texture *resolve[8];
 	unsigned resolve_level[8];
+	unsigned depth_clamp;                     /* -setDepthClipMode:: 0 Clip (default), 1 Clamp */
 };
 
 /* One draw: PROGRAM over VERTEX_COUNT vertices from VERTEX_START, PRIMITIVE an MTLPrimitiveType (Point 0, Line 1,
@@ -550,6 +551,7 @@ void arcturus_engine_queue_free(arcturus_engine_queue *queue);
  * fills, blits, dispatches and anything asked back wait for what was told before them. Set it with no command buffer
  * of the queue being recorded. */
 void arcturus_engine_queue_set_deferred(arcturus_engine_queue *queue, int on);
+void arcturus_engine_queue_set_timestamps(arcturus_engine_queue *queue, int on);
 
 arcturus_engine_cb *arcturus_engine_cb_new(arcturus_engine_queue *queue);
 /* the command buffer is released by its owner; one still in flight is waited for first. It may be freed inside its
@@ -564,6 +566,10 @@ int arcturus_engine_cb_fill(arcturus_engine_cb *cb, arcturus_engine_buffer *buff
 int arcturus_engine_cb_blit(arcturus_engine_cb *cb, arcturus_engine_texture *from, unsigned from_level, unsigned sx, unsigned sy,
     unsigned sw, unsigned sh, arcturus_engine_texture *to, unsigned to_level, unsigned dx, unsigned dy, unsigned dw,
     unsigned dh, int linear);
+/* aspect: 0 colour/default, 1 depth plane (TILE6_3 FMT6_32_FLOAT), 2 stencil plane (TILE6_3 FMT6_8_UINT) */
+int arcturus_engine_cb_blit_aspect(arcturus_engine_cb *cb, arcturus_engine_texture *from, unsigned from_level, unsigned sx, unsigned sy,
+    unsigned sw, unsigned sh, arcturus_engine_texture *to, unsigned to_level, unsigned dx, unsigned dy, unsigned dw,
+    unsigned dh, int linear, unsigned aspect);
 /* FROM's level 0 into TO's level 0 turned by the 2D engine (a6xx_rotation ROTATION: 1 and 3 quarter turns, which take
  * a TO of FROM's sides swapped, 2 a half turn, 4 and 5 the flips): one pixel format, copied pixel for pixel. A
  * framebuffer CoreAnimation renders landscape over the portrait display surface goes into it so. -1 with the reason. */
@@ -597,6 +603,8 @@ void arcturus_engine_cb_set_gmem_max_tiles(arcturus_engine_cb *cb, unsigned tile
 void arcturus_engine_cb_set_gmem_binning(arcturus_engine_cb *cb, int on);
 /* every fragment texture of CB's draws the null texture (CommandBuffer::setNullFsTextures): for measuring only */
 void arcturus_engine_cb_set_null_fs_textures(arcturus_engine_cb *cb, int on);
+/* supply zeros for unbound constant buffer slots on CB's draws (CommandBuffer::setZeroMissingUbos) */
+void arcturus_engine_cb_set_zero_missing_ubos(arcturus_engine_cb *cb, int on);
 /* each draw of CB's sysmem passes timed alone (CommandBuffer::setProfileDraws, before anything is recorded) and, once it
  * has completed, draw I's program name (valid while CB lives) and microseconds; the count is returned, -1 past them */
 void arcturus_engine_cb_set_profile_draws(arcturus_engine_cb *cb, int on);
@@ -632,6 +640,12 @@ int arcturus_engine_cb_dispatch2(arcturus_engine_cb *cb, arcturus_engine_kernel 
     arcturus_engine_buffer *const *buffers, const uint64_t *offsets, unsigned count,
     arcturus_engine_texture *const *textures, unsigned texture_count,
     arcturus_engine_sampler *const *samplers, unsigned sampler_count);
+/* dispatchThreads:threadsPerThreadgroup:: THREADS threads partitioned into 1..8 exact uniform sub-dispatches of at most
+ * GROUP_SIZE threads per threadgroup (non-uniform threadgroup grids). */
+int arcturus_engine_cb_dispatch_threads(arcturus_engine_cb *cb, arcturus_engine_kernel *kernel, const unsigned threads[3], const unsigned group_size[3],
+    arcturus_engine_buffer *const *buffers, const uint64_t *offsets, unsigned count,
+    arcturus_engine_texture *const *textures, unsigned texture_count,
+    arcturus_engine_sampler *const *samplers, unsigned sampler_count);
 /* dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:: as arcturus_engine_cb_dispatch2
  * with the group counts three 32-bit words in ARGS at ARGS_OFFSET (a multiple of 4), read by the GPU when the dispatch
  * runs -- an earlier dispatch on the queue may write them. -1 with the reason, as the direct form. */
@@ -654,6 +668,8 @@ void arcturus_engine_cb_set_threadgroup_length(arcturus_engine_cb *cb, unsigned 
 void arcturus_engine_cb_set_threadgroup_length_at(arcturus_engine_cb *cb, unsigned index, unsigned length);
 /* something the caller could not record: the command buffer will end in ARCTURUS_ENGINE_ERROR, saying WHY */
 void arcturus_engine_cb_fail(arcturus_engine_cb *cb, const char *why);
+/* transition CB from NOT_ENQUEUED to ENQUEUED (MTLCommandBuffer -enqueue) */
+void arcturus_engine_cb_enqueue(arcturus_engine_cb *cb);
 /* CALLBACK(CB, CONTEXT) runs once, after completion or error, on the queue's thread; may be NULL */
 void arcturus_engine_cb_commit(arcturus_engine_cb *cb, void (*callback)(arcturus_engine_cb *cb, void *context), void *context);
 void arcturus_engine_cb_wait(arcturus_engine_cb *cb);
@@ -669,6 +685,8 @@ enum arcturus_engine_status arcturus_engine_cb_status(arcturus_engine_cb *cb);
 const char *arcturus_engine_cb_error(arcturus_engine_cb *cb);
 /* how long the GPU had it, in nanoseconds (commit to fence), once completed */
 int64_t arcturus_engine_cb_gpu_nanoseconds(arcturus_engine_cb *cb);
+/* hardware CP_ALWAYS_ON_COUNTER (19.2 MHz) start & end ticks of this submission (0 when unset) */
+void arcturus_engine_cb_gpu_ticks(arcturus_engine_cb *cb, uint64_t *start_ticks, uint64_t *end_ticks);
 
 #ifdef __cplusplus
 }

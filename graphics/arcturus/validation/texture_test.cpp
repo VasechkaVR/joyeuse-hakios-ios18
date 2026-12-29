@@ -83,8 +83,10 @@ TEST(texture_pitch_is_mesas_layout_rule) {
     CHECK(formatInfo(PixelFormat::kR32Float)->fmt6 == a6xx::FMT6_32_FLOAT && formatInfo(PixelFormat::kRGBA32Float)->fmt6 == a6xx::FMT6_32_32_32_32_FLOAT);
     CHECK(formatInfo(PixelFormat::kRGBA8UnormSrgb)->srgb && !formatInfo(PixelFormat::kRGBA8Unorm)->srgb);
     CHECK(formatInfo(PixelFormat::kBGRA8Unorm)->swap == a6xx::WXYZ && formatInfo(PixelFormat::kRGBA8Unorm)->swap == a6xx::WZYX);
-    // a format outside them is nobody's
-    CHECK(formatInfo(PixelFormat(93)) == nullptr);   // RGB9E5Float
+    // RGB9E5Float is served for sampling alone; an unserved format is nobody's
+    f = formatInfo(PixelFormat::kRGB9E5Float);
+    CHECK(f != nullptr && f->fmt6 == a6xx::FMT6_9_9_9_E5_FLOAT && f->bytesPerPixel == 4 && !f->hasAlpha && f->sampledOnly);
+    CHECK(formatInfo(PixelFormat(91)) == nullptr);   // RGB10A2Uint
     // the integer ones, each its FMT and class: what tex_copy's lanes measured on the phone (probe 7g) rests on these
     CHECK(formatInfo(PixelFormat::kR8Uint)->fmt6 == a6xx::FMT6_8_UINT && formatInfo(PixelFormat::kR8Uint)->element == kElemUint);
     CHECK(formatInfo(PixelFormat::kRG16Sint)->fmt6 == a6xx::FMT6_16_16_SINT && formatInfo(PixelFormat::kRG16Sint)->element == kElemInt);
@@ -157,8 +159,8 @@ TEST(texture_make_lays_the_memory_out_and_refuses_by_name) {
         }
     }
     d = TextureDesc{};
-    d.format = PixelFormat(93);
-    CHECK(has(refusedMake(r, d), "pixel format 93: not one of the formats served"));
+    d.format = PixelFormat(91);
+    CHECK(has(refusedMake(r, d), "pixel format 91: not one of the formats served"));
     d = TextureDesc{};
     d.width = 0;
     CHECK(has(refusedMake(r, d), "a texture of 0 x 1: each side is 1 to 32767"));
@@ -894,8 +896,13 @@ TEST(a_texture_view_names_a_level_or_a_slice_of_its_parents_memory) {
     if (prefix != nullptr) CHECK_EQ(prefix->levelAddress(1), mip->levelAddress(1));
     CHECK(Texture::view(mip, PixelFormat::kRG8Unorm, TextureType::k2D, 0, 1, 0, 1, &why) == nullptr);
     CHECK(has(why, "as many bytes a pixel"));
-    CHECK(Texture::view(mip, PixelFormat::kRGBA8Unorm, TextureType::k2D, 1, 2, 0, 1, &why) == nullptr);
-    CHECK(has(why, "served are"));
+    auto subRange = Texture::view(mip, PixelFormat::kRGBA8Unorm, TextureType::k2D, 1, 2, 0, 1, &why);
+    CHECK(subRange != nullptr);
+    if (subRange != nullptr) {
+        CHECK_EQ(subRange->levels(), 2u);
+        CHECK_EQ(subRange->gpuAddress(), mip->levelAddress(1));
+        CHECK_EQ(subRange->levelAddress(1), mip->levelAddress(2));
+    }
     CHECK(Texture::view(mip, PixelFormat::kRGBA8Unorm, TextureType::k2D, 3, 2, 0, 1, &why) == nullptr);
     CHECK(has(why, "outside the texture"));
 
@@ -964,12 +971,12 @@ TEST(a_textures_plan_is_the_memory_make_gives_it) {
         CHECK_EQ(pitch, t->bytesPerRow());
     }
     // what make refuses, plan refuses in the same words
-    TextureDesc bad = shaped(TextureType::k2D, PixelFormat(93), 4, 4, 1, 1, 1, kTextureUsageRead);
+    TextureDesc bad = shaped(TextureType::k2D, PixelFormat(91), 4, 4, 1, 1, 1, kTextureUsageRead);
     const FormatInfo* info = nullptr;
     uint64_t pitch = 0, bytes = 0;
     std::string why;
     CHECK(!Texture::plan(bad, &info, &pitch, &bytes, &why));
-    CHECK(has(why, "pixel format 93: not one of the formats served"));
+    CHECK(has(why, "pixel format 91: not one of the formats served"));
 }
 
 // A 1D array a kernel writes (Resident Evil 4 asks for a 512 x 1 R16Float one with usage 3): made, and stored through

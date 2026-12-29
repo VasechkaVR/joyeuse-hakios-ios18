@@ -29,8 +29,9 @@ using namespace a6xx;
 std::string n(uint64_t v) { return std::to_string(v); }
 
 // what the RB, SP_FS_MRT and the 2D engine's destination are given: the colour column of fd6_format_table.c, which
-// differs from the TP's FMT for RGB10A2 (10_10_10_2_UNORM_DEST)
+// differs from the TP's FMT for RGB10A2 (10_10_10_2_UNORM_DEST) and A1BGR5 (5_5_5_1_UNORM with XYZW)
 a6xx_format colorFmt(const FormatInfo& f) { return f.rbFmt != FMT6_NONE ? f.rbFmt : f.fmt6; }
+a3xx_color_swap colorSwap(const FormatInfo& f) { return f.hasRbSwap ? f.rbSwap : f.swap; }
 
 bool refuse(std::string* why, const std::string& text) {
     if (why != nullptr) *why = text;
@@ -145,7 +146,7 @@ MrtWords mrtWords(const Texture& t, uint32_t level, uint32_t slice = 0) {
     const uint64_t base = t.levelAddress(level) + (slice != 0 ? uint64_t(slice) * t.sliceBytes() : 0);
     // (a compressed one tiled, its components WZYX whatever the format's swap: "CCU ignores swap and always uses WZYX
     // when tiled", fd6_pipe2swap in fd6_format_table.c:370-375, which is what the sampled view reads it with)
-    m.bufInfo = rbMrtBufInfo(colorFmt(f), t.compressed() ? TILE6_3 : TILE6_LINEAR, t.compressed() ? WZYX : f.swap);
+    m.bufInfo = rbMrtBufInfo(colorFmt(f), t.compressed() ? TILE6_3 : TILE6_LINEAR, t.compressed() ? WZYX : colorSwap(f));
     if (t.compressed()) {
         // its flag buffer, as tu6_emit_mrt / fd6 emit_mrt write it (fd6_view.c's FLAG_BUFFER_PITCH: the pitch, the layer
         // size over 4); RB_RENDER_CNTL.FLAG_MRTS turns its use on -- in a tile too, where turnip writes the same words
@@ -237,7 +238,7 @@ struct PushedRange {
 // The stage's pushed ranges against its own [[buffer(n)]] table, by compute's rules (compute.cpp: the range is ir3's,
 // in whole vec4 and padded -- a 16-byte float4 is pushed as 64 bytes -- so the read must stay inside the bound object's
 // pages, not inside the length bound; it must land inside the stage's constlen). False with *why naming the stage.
-bool pushedRanges(const Stage& s, const Bindings& b, std::vector<PushedRange>* out, std::string* why) {
+bool pushedRanges(const Stage& s, const Bindings& b, std::vector<PushedRange>* out, std::string* why, bool zeroMissingUbos = false) {
     const Kernel& k = s.k;
     auto name = [&s]() { return std::string(stageName(s)); };   // (built only for a refusal: a string a draw is an allocation a draw)
     size_t used = 0;
@@ -271,6 +272,11 @@ bool pushedRanges(const Stage& s, const Bindings& b, std::vector<PushedRange>* o
             continue;
         }
         if (r.block >= b.buffers.size() || b.buffers[r.block].buffer == nullptr) {
+            if ((zeroMissingUbos || r.block < b.buffers.size()) && r.sizeDwords != 0 && r.sizeDwords % 4 == 0 && r.offsetVec4 + r.sizeDwords / 4 <= k.constlen) {
+                PushedRange& p = nextSlot(r.offsetVec4, r.sizeDwords / 4, 0);
+                p.words.assign(r.sizeDwords, 0u);
+                continue;
+            }
             return refuse(why, name() + ": no buffer bound at index " + n(r.block) + " (its constant buffer)");
         }
         const Binding& x = b.buffers[r.block];
@@ -454,8 +460,9 @@ bool vertexFetch(const Stage& vs, const VertexDescriptor& vd, const Draw& draw, 
         // one the last vertex, which an indexed draw names only in its index buffer -- there the check is the GPU's own
         // (VFD_FETCH_SIZE bounds the fetch: an index past it reads zeros, robust-buffer style, not what follows)
         // (an indirect draw's counts are the GPU's to read: every attribute is bounded by the fetch size alone, as above)
+        const bool decodeFloat = fi->isFloat || ((vs.floatAttrMask >> loc) & 1u) != 0;
         if ((!perInstance && draw.indexBuffer != nullptr) || draw.indirect != nullptr) {
-            f->decode[loc] = vfdDecodeInstr(a.bufferIndex, a.offset, perInstance, fi->fmt6, fi->swap, fi->isFloat);
+            f->decode[loc] = vfdDecodeInstr(a.bufferIndex, a.offset, perInstance, fi->fmt6, fi->swap, decodeFloat);
             f->stepRate[loc] = perInstance ? l.stepRate : 0;
         } else {
             const uint64_t last = perInstance ? uint64_t(draw.baseInstance) + uint64_t(draw.instanceCount == 0 ? 0 : draw.instanceCount - 1) / l.stepRate
@@ -467,7 +474,7 @@ bool vertexFetch(const Stage& vs, const VertexDescriptor& vd, const Draw& draw, 
             }
             // per instance: INSTANCED and the divisor in VFD_DECODE_STEP_RATE (tu6_emit_vertex_input, tu_pipeline.cc:2345-2354);
             // per vertex: turnip's divisor 0, unread when not INSTANCED (fd6 writes 1, fd6_context.cc:97-98)
-            f->decode[loc] = vfdDecodeInstr(a.bufferIndex, a.offset, perInstance, fi->fmt6, fi->swap, fi->isFloat);
+            f->decode[loc] = vfdDecodeInstr(a.bufferIndex, a.offset, perInstance, fi->fmt6, fi->swap, decodeFloat);
             f->stepRate[loc] = perInstance ? l.stepRate : 0;
         }
         f->dest[loc] = vfdDestCntlInstr(in.compmask, in.regid);
@@ -531,11 +538,26 @@ struct ClearWords {
 
 uint32_t channelsOf(const FormatInfo& f) {
     switch (f.fmt6) {
-    case FMT6_8_UNORM: case FMT6_16_FLOAT: case FMT6_32_UINT: case FMT6_32_FLOAT: case FMT6_16_UNORM: case FMT6_16_UINT: case FMT6_16_SINT: return 1;
-    case FMT6_8_8_UNORM: case FMT6_16_16_FLOAT: case FMT6_32_32_FLOAT: return 2;
+    case FMT6_8_UNORM: case FMT6_8_SNORM: case FMT6_8_UINT: case FMT6_8_SINT:
+    case FMT6_16_UNORM: case FMT6_16_SNORM: case FMT6_16_FLOAT: case FMT6_16_UINT: case FMT6_16_SINT:
+    case FMT6_32_UINT: case FMT6_32_SINT: case FMT6_32_FLOAT: return 1;
+    case FMT6_8_8_UNORM: case FMT6_8_8_SNORM: case FMT6_8_8_UINT: case FMT6_8_8_SINT:
+    case FMT6_16_16_UNORM: case FMT6_16_16_SNORM: case FMT6_16_16_FLOAT: case FMT6_16_16_UINT: case FMT6_16_16_SINT:
+    case FMT6_32_32_UINT: case FMT6_32_32_SINT: case FMT6_32_32_FLOAT: return 2;
     case FMT6_5_6_5_UNORM: case FMT6_11_11_10_FLOAT: return 3;
     default: return 4;
     }
+}
+
+uint32_t clearUint(double c, uint32_t maxVal) {
+    if (!(c > 0.0)) return 0u;
+    if (c >= double(maxVal)) return maxVal;
+    return uint32_t(c);
+}
+
+uint32_t clearSint(double c, int64_t minVal, int64_t maxVal, uint32_t mask) {
+    int64_t v = c <= double(minVal) ? minVal : c >= double(maxVal) ? maxVal : int64_t(c);
+    return uint32_t(v) & mask;
 }
 
 bool clearWords(const FormatInfo& f, const double colour[4], ClearWords* out, std::string* why) {
@@ -552,16 +574,23 @@ bool clearWords(const FormatInfo& f, const double colour[4], ClearWords* out, st
         out->ifmt = R2D_UNORM8;
         out->value[3] = unorm8Of(float(colour[3]));
         return true;
-    // (5- and 6-bit channels go through the 2D engine's 8-bit unorm too: turnip's format_to_ifmt picks by the red
+    // (4-, 5- and 6-bit channels go through the 2D engine's 8-bit unorm too: turnip's format_to_ifmt picks by the red
     // channel's size, 4, 5 and 8 alike, tu_clear_blit.cc:55-59)
-    case FMT6_8_UNORM: case FMT6_8_8_UNORM: case FMT6_8_8_8_8_UNORM: case FMT6_5_6_5_UNORM: case FMT6_5_5_5_1_UNORM:
+    case FMT6_8_UNORM: case FMT6_8_8_UNORM: case FMT6_8_8_8_8_UNORM:
+    case FMT6_4_4_4_4_UNORM: case FMT6_5_6_5_UNORM: case FMT6_5_5_5_1_UNORM: case FMT6_1_5_5_5_UNORM:
         out->ifmt = f.srgb ? R2D_UNORM8_SRGB : R2D_UNORM8;
         for (uint32_t i = 0; i < channels; i++) {
             const float linear = float(colour[i]);
             out->value[i] = unorm8Of(f.srgb && i < 3 ? linearToSrgb(linear) : linear);
         }
         return true;
+    case FMT6_8_SNORM: case FMT6_8_8_SNORM: case FMT6_8_8_8_8_SNORM:
+        out->ifmt = R2D_FLOAT16;
+        for (uint32_t i = 0; i < channels; i++) out->value[i] = halfOf(float(colour[i]));
+        return true;
     // (11- and 10-bit float channels through 16-bit float too: turnip's format_to_ifmt picks by the red channel's size)
+    case FMT6_16_UNORM: case FMT6_16_16_UNORM: case FMT6_16_16_16_16_UNORM:
+    case FMT6_16_SNORM: case FMT6_16_16_SNORM: case FMT6_16_16_16_16_SNORM:
     case FMT6_16_FLOAT: case FMT6_16_16_FLOAT: case FMT6_16_16_16_16_FLOAT: case FMT6_11_11_10_FLOAT: case FMT6_10_10_10_2_UNORM:
         out->ifmt = R2D_FLOAT16;
         for (uint32_t i = 0; i < channels; i++) out->value[i] = halfOf(float(colour[i]));
@@ -570,15 +599,29 @@ bool clearWords(const FormatInfo& f, const double colour[4], ClearWords* out, st
         out->ifmt = R2D_FLOAT32;
         for (uint32_t i = 0; i < channels; i++) out->value[i] = fui(float(colour[i]));
         return true;
-    case FMT6_32_UINT: case FMT6_32_32_32_32_UINT:
+    case FMT6_8_UINT: case FMT6_8_8_UINT: case FMT6_8_8_8_8_UINT:
+        out->ifmt = R2D_INT8;
+        for (uint32_t i = 0; i < channels; i++) out->value[i] = clearUint(colour[i], 0xffu);
+        return true;
+    case FMT6_8_SINT: case FMT6_8_8_SINT: case FMT6_8_8_8_8_SINT:
+        out->ifmt = R2D_INT8;
+        for (uint32_t i = 0; i < channels; i++) out->value[i] = clearSint(colour[i], -128, 127, 0xffu);
+        return true;
+    case FMT6_16_UINT: case FMT6_16_16_UINT: case FMT6_16_16_16_16_UINT:
+        out->ifmt = R2D_INT16;
+        for (uint32_t i = 0; i < channels; i++) out->value[i] = clearUint(colour[i], 0xffffu);
+        return true;
+    case FMT6_16_SINT: case FMT6_16_16_SINT: case FMT6_16_16_16_16_SINT:
+        out->ifmt = R2D_INT16;
+        for (uint32_t i = 0; i < channels; i++) out->value[i] = clearSint(colour[i], -32768, 32767, 0xffffu);
+        return true;
+    case FMT6_32_UINT: case FMT6_32_32_UINT: case FMT6_32_32_32_32_UINT:
         out->ifmt = R2D_INT32;
-        for (uint32_t i = 0; i < channels; i++) {
-            const double c = colour[i];
-            if (c < 0.0 || c > 4294967295.0 || c != std::floor(c)) {
-                return refuse(why, "a clear colour of " + std::to_string(c) + " in channel " + n(i) + " of " + f.name + ": an integer target takes whole numbers 0 to 4294967295");
-            }
-            out->value[i] = uint32_t(c);
-        }
+        for (uint32_t i = 0; i < channels; i++) out->value[i] = clearUint(colour[i], 0xffffffffu);
+        return true;
+    case FMT6_32_SINT: case FMT6_32_32_SINT: case FMT6_32_32_32_32_SINT:
+        out->ifmt = R2D_INT32;
+        for (uint32_t i = 0; i < channels; i++) out->value[i] = clearSint(colour[i], -2147483648ll, 2147483647ll, 0xffffffffu);
         return true;
     default:
         return refuse(why, std::string("a Clear of ") + f.name + ": the 2D engine's intermediate format for it is not worked out here");
@@ -656,20 +699,24 @@ std::pair<uint32_t, uint32_t> windowOf(const RenderPass& pass) {
         w = std::min(w, L.width);
         h = std::min(h, L.height);
     }
-    // a pass of depth alone (a shadow map's) is the depth attachment's size; beside colour it is the same size (checkTarget)
+    // a pass of depth or stencil alone is that attachment's size; beside colour it is the same size (checkTarget)
     if (pass.depth != nullptr) {
         w = std::min(w, pass.depth->level(pass.depthLevel).width);
         h = std::min(h, pass.depth->level(pass.depthLevel).height);
     }
+    if (pass.stencil != nullptr) {
+        w = std::min(w, pass.stencil->width());
+        h = std::min(h, pass.stencil->height());
+    }
     return {w, h};
 }
 
-// the first attachment the pass has, colour before depth: what a draw's defaults (viewport, the LRZ's format) take
+// the first attachment the pass has, colour before depth before stencil: what a draw's defaults take
 const Texture* firstAttachment(const RenderPass& pass) {
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
         if (attachmentOf(pass, i).texture != nullptr) return attachmentOf(pass, i).texture;
     }
-    return pass.depth;
+    return pass.depth != nullptr ? pass.depth : pass.stencil;
 }
 
 Attachment attachmentOf(const RenderPass& p, uint32_t i) {
@@ -761,8 +808,18 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
         // (a texture made without shader-read usage is sampled all the same, as Apple's driver samples it -- Metal's
         // validation layer alone holds a draw to the usage: PosterBoard's downsample_4_frag_lph samples a target it made
         // as a render target only, and the draw was refused; a colour texture's layout here is the same whatever its usage)
-        TexConst d = tex->sampledDescriptor();
+        TexConst d = tex->sampledDescriptor(kt.cubeAsArray != 0);
         memcpy(out->texWords[t], d.dword, sizeof d.dword);
+    }
+    bool anySampled = false, all32BitFloat = true;
+    for (uint32_t t = 0; t < out->numTex; t++) {
+        if (k.textures[t].kind != kTexSampled) continue;
+        if (t >= b.textures.size() || b.textures[t] == nullptr) continue;
+        anySampled = true;
+        const PixelFormat pf = b.textures[t]->info().format;
+        if (pf != PixelFormat::kR32Float && pf != PixelFormat::kRG32Float && pf != PixelFormat::kRGBA32Float) {
+            all32BitFloat = false;
+        }
     }
     out->numSamp = 1;
     for (uint32_t m = 0; m < kMaxDrawTextureSlots; m++) {
@@ -780,6 +837,11 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
             continue;
         }
         memcpy(out->sampWords[m], b.samplers[m]->words, 16);
+        if (anySampled && all32BitFloat) {
+            out->sampWords[m][0] &= ~(A6XX_TEX_SAMP_0_XY_MAG__MASK | A6XX_TEX_SAMP_0_XY_MIN__MASK |
+                                      A6XX_TEX_SAMP_0_ANISO__MASK | A6XX_TEX_SAMP_0_MIPFILTER_LINEAR_NEAR);
+            out->sampWords[m][2] &= ~A6XX_TEX_SAMP_2_CHROMA_LINEAR;
+        }
     }
     if (fs.numSamplerPrefetch > kMaxSamplerPrefetch) {
         return refuse(why, name + " has " + n(fs.numSamplerPrefetch) + " texture prefetches: ir3 makes at most " + n(kMaxSamplerPrefetch));
@@ -807,7 +869,7 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
 // below it may be one no ldc reads (QuartzCore's path_blit_vert_lph reads 1 and 2 and leaves 0 unbound), and an
 // unbound one there gets a descriptor of size 0, which the ldc's bound check turns into zeros, rather than whatever
 // the block held.
-bool uboDescriptors(const Stage& s, const Bindings& b, uint64_t program, std::vector<uint32_t>* out, std::string* why) {
+bool uboDescriptors(const Stage& s, const Bindings& b, uint64_t program, std::vector<uint32_t>* out, std::string* why, bool zeroMissingUbos = false) {
     auto name = [&s]() { return std::string(stageName(s)); };   // (built only for a refusal: a string a draw is an allocation a draw)
     out->clear();
     for (uint32_t u = 0; u < s.k.numUbos; u++) {
@@ -820,7 +882,7 @@ bool uboDescriptors(const Stage& s, const Bindings& b, uint64_t program, std::ve
             continue;
         }
         if (u >= b.buffers.size() || b.buffers[u].buffer == nullptr) {
-            if (u + 1 == s.k.numUbos) {
+            if (u + 1 == s.k.numUbos && !zeroMissingUbos) {
                 return refuse(why, name() + ": no buffer bound at index " + n(u) + " (a constant buffer it indexes)");
             }
             out->push_back(0);
@@ -977,7 +1039,7 @@ void fillStream(pm4::Stream& stream, const Texture& target, const ClearWords& c,
                                                 A6XX_RB_2D_DST_PITCH(uint32_t(L.pitch))});
         regs(stream, REG_A6XX_RB_2D_DST_FLAGS, {uint32_t(target.flagAddress()), uint32_t(target.flagAddress() >> 32), A6XX_RB_2D_DST_FLAGS_PITCH(target.flagPitch())});
     } else {
-        regs(stream, REG_A6XX_RB_2D_DST_INFO, {rb2dDstInfo(colorFmt(f), tile, f.swap, f.srgb), uint32_t(at), uint32_t(at >> 32), A6XX_RB_2D_DST_PITCH(uint32_t(L.pitch))});
+        regs(stream, REG_A6XX_RB_2D_DST_INFO, {rb2dDstInfo(colorFmt(f), tile, colorSwap(f), f.srgb), uint32_t(at), uint32_t(at >> 32), A6XX_RB_2D_DST_PITCH(uint32_t(L.pitch))});
         regs(stream, REG_A6XX_RB_2D_DST_FLAGS, {0, 0, 0});
     }
     command1(stream, CP_BLIT, cpBlit0(BLIT_OP_SCALE));
@@ -1125,7 +1187,7 @@ bool checkTarget(const RenderPass& pass, std::string* why) {
         if (pass.depthLevel >= d.levels()) {
             return refuse(why, "the depth attachment names mip level " + n(pass.depthLevel) + " of a texture of " + n(d.levels()));
         }
-        if (pass.stencil != nullptr && pass.depthLevel != 0) {
+        if (pass.stencil != nullptr && pass.stencil == pass.depth && pass.depthLevel != 0) {
             return refuse(why, "a stencil attachment at mip level " + n(pass.depthLevel) + ": a depth-stencil texture's S8 plane is laid out for level 0 "
                                "alone (texture.cpp, textureBytes)");
         }
@@ -1159,8 +1221,22 @@ bool checkTarget(const RenderPass& pass, std::string* why) {
         }
     }
     if (pass.stencil != nullptr) {
-        if (pass.stencil != pass.depth || !pass.stencil->info().stencil) {
+        const Texture& st = *pass.stencil;
+        const bool standaloneStencil = st.info().stencil && !st.info().depth;
+        if (!st.info().stencil || (!standaloneStencil && pass.stencil != pass.depth)) {
             return refuse(why, "a stencil attachment that is not the depth attachment's own Depth32Float_Stencil8 texture: the S8 plane of that one texture is what is served");
+        }
+        if ((st.usage() & kTextureUsageRenderTarget) == 0) {
+            return refuse(why, "the stencil texture was made without render-target usage (MTLTextureUsageRenderTarget, 4)");
+        }
+        if (st.samples() != firstAttachment(pass)->samples()) {
+            return refuse(why, "a stencil attachment of " + n(st.samples()) + " sample(s) beside another attachment of " + n(firstAttachment(pass)->samples()) +
+                                   ": a pass's attachments share one sample count");
+        }
+        const Attachment c = attachmentOf(pass, 0).texture != nullptr ? attachmentOf(pass, 0) : Attachment{nullptr, 0, LoadAction::kLoad, StoreAction::kStore, nullptr, 0};
+        if (c.texture != nullptr && (st.width() < c.texture->level(c.level).width || st.height() < c.texture->level(c.level).height)) {
+            return refuse(why, "a " + n(st.width()) + " x " + n(st.height()) + " stencil attachment beside a " +
+                                   n(c.texture->level(c.level).width) + " x " + n(c.texture->level(c.level).height) + " colour attachment");
         }
         if (pass.stencilLoad != LoadAction::kLoad && pass.stencilLoad != LoadAction::kDontCare && pass.stencilLoad != LoadAction::kClear) {
             return refuse(why, "stencil load action " + n(uint32_t(pass.stencilLoad)) + ": MTLLoadAction is DontCare (0), Load (1) or Clear (2)");
@@ -1391,7 +1467,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     }
     // each stage's pushed constant ranges out of its own [[buffer(n)]] table (Metal's setVertexBuffer / setFragmentBuffer)
     static thread_local std::vector<PushedRange> vsRanges, fsRanges;
-    if (!pushedRanges(vs, vsBindings, &vsRanges, why) || !pushedRanges(fs, fsBindings, &fsRanges, why)) {
+    if (!pushedRanges(vs, vsBindings, &vsRanges, why, o.zeroMissingUbos) || !pushedRanges(fs, fsBindings, &fsRanges, why, o.zeroMissingUbos)) {
         return false;
     }
     {
@@ -1410,9 +1486,6 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         return false;
     }
 
-    if (vs.clipMask != 0 || vs.cullMask != 0) {
-        return refuse(why, std::string(stageName(vs)) + " writes clip or cull distances: not served");
-    }
     if (vs.writesLayer || vs.writesViewport) {
         return refuse(why, std::string(stageName(vs)) + " writes a layer or viewport index: not served");
     }
@@ -1438,10 +1511,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (fs.sampleMaskInRegid != kRegidNone) {
         return refuse(why, std::string(stageName(fs)) + " reads the sample mask: not served");
     }
-    if (validReg(fs.ijRegid[IJ_PERSP_SAMPLE]) || validReg(fs.ijRegid[IJ_PERSP_CENTROID]) || validReg(fs.ijRegid[IJ_LINEAR_SAMPLE]) ||
-        validReg(fs.ijRegid[IJ_LINEAR_CENTROID])) {
-        return refuse(why, std::string(stageName(fs)) + " reads centroid or per-sample barycentrics: no multisampling is served");
-    }
+    // (centroid and per-sample barycentrics are wired into HLSQ_CONTROL_3/4, GRAS_CNTL, RB_RENDER_CONTROL0 below)
     // (a stage that runs once a sample -- one that reads a multisample target, compiler.cpp lowerFbRead -- is drawn so:
     // PER_SAMP_MODE, the draw's fs inputs below)
     // (a dual-source stage, [[color(0), index(1)]]: ir3 gives its second colour FRAG_RESULT_DATA1, which is not an
@@ -1526,7 +1596,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         return false;
     }
     static thread_local std::vector<uint32_t> vsUbos, fsUbos;
-    if (!uboDescriptors(vs, vsBindings, vsProgram, &vsUbos, why) || !uboDescriptors(fs, fsBindings, fsProgram, &fsUbos, why)) {
+    if (!uboDescriptors(vs, vsBindings, vsProgram, &vsUbos, why, o.zeroMissingUbos) ||
+        !uboDescriptors(fs, fsBindings, fsProgram, &fsUbos, why, o.zeroMissingUbos)) {
         return false;
     }
     static thread_local GfxIbos ibos;
@@ -1688,10 +1759,11 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (o.mrt) {
         for (uint32_t i = 0; i < numRt; i++) {
             const Attachment a = ((o.deadMrt >> i) & 1) ? Attachment{} : attachmentOf(pass, i);
-            const Texture* named = a.texture != nullptr ? a.texture : firstAttachment(pass) != pass.depth ? firstAttachment(pass) : nullptr;
+            const Texture* first = firstAttachment(pass);
+            const Texture* named = a.texture != nullptr ? a.texture : (first != pass.depth && first != pass.stencil) ? first : nullptr;
             if (named == nullptr) {
                 const FormatInfo& rgba = *formatInfo(PixelFormat::kRGBA8Unorm);
-                const Texture& d = *pass.depth;
+                const Texture& d = pass.depth != nullptr ? *pass.depth : *pass.stencil;
                 mrts[i] = MrtWords{rbMrtBufInfo(rgba.fmt6, TILE6_LINEAR, rgba.swap), rbMrtPitch(uint32_t(d.bytesPerRow())), rbMrtArrayPitch(uint32_t(d.buffer()->length())),
                                    uint32_t(d.gpuAddress()), uint32_t(d.gpuAddress() >> 32), 0, spFsMrtReg(rgba.fmt6, false, false), false};
                 continue;
@@ -1761,28 +1833,35 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // its base, BASE_GMEM 0 in sysmem, the same format in GRAS_SU_DEPTH_BUFFER_INFO, the flag buffer 0 (no UBWC), no
     // stencil. A6XX's RB_DEPTH_BUFFER_INFO has no tile field: the RB reads and writes depth TILE6_3, the only layout the
     // hardware has for it (fd6_layout.c:157-164), which is how texture.cpp lays a Depth32Float texture out.
-    if (o.zsNone && pass.depth == nullptr) {
-        regs(sZs, REG_A6XX_RB_DEPTH_BUFFER_INFO, {A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH6_NONE), 0, 0, 0, 0, 0});
-        reg(sZs, REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO, A6XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH6_NONE));
-        reg(sZs, REG_A6XX_RB_STENCIL_INFO, 0);
-    }
-    if (pass.depth != nullptr && (!staticsCached || (ex & kStaticsZs))) {
-        const Texture& d = *pass.depth;
-        // (a depth array's layer: that many tiled planes on, sliceBytes apart)
-        const uint64_t depthAt = d.levelAddress(pass.depthLevel) + uint64_t(pass.depthSlice) * d.sliceBytes();
-        // (in a tile the depths are in their bin, BASE_GMEM the plan's: tu6_emit_zs's tu_attachment_gmem_offset)
-        regs(sZs, REG_A6XX_RB_DEPTH_BUFFER_INFO,
-             {A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH6_32), A6XX_RB_DEPTH_BUFFER_PITCH(uint32_t(d.level(pass.depthLevel).pitch)),
-              A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(uint32_t(d.depthPlaneBytes())), uint32_t(depthAt), uint32_t(depthAt >> 32), gmem != nullptr ? gmem->depthBase : 0u});
-        reg(sZs, REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO, A6XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH6_32));
-        regs(sZs, REG_A6XX_RB_DEPTH_FLAG_BUFFER_BASE, {0, 0, 0});
+    if (!staticsCached || (ex & kStaticsZs)) {
+        if (pass.depth != nullptr) {
+            const Texture& d = *pass.depth;
+            // (a depth array's layer: that many tiled planes on, sliceBytes apart)
+            const uint64_t depthAt = d.levelAddress(pass.depthLevel) + uint64_t(pass.depthSlice) * d.sliceBytes();
+            // (in a tile the depths are in their bin, BASE_GMEM the plan's: tu6_emit_zs's tu_attachment_gmem_offset)
+            regs(sZs, REG_A6XX_RB_DEPTH_BUFFER_INFO,
+                 {A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH6_32), A6XX_RB_DEPTH_BUFFER_PITCH(uint32_t(d.level(pass.depthLevel).pitch)),
+                  A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(uint32_t(d.depthPlaneBytes())), uint32_t(depthAt), uint32_t(depthAt >> 32), gmem != nullptr ? gmem->depthBase : 0u});
+            reg(sZs, REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO, A6XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH6_32));
+            regs(sZs, REG_A6XX_RB_DEPTH_FLAG_BUFFER_BASE, {0, 0, 0});
+        } else if (pass.stencil != nullptr) {
+            // Standalone S8_UINT (fd6_gmem.cc:167, tu_util.h:359): S8 is implemented as Z32_S8 minus the Z32 plane;
+            // DEPTH6_NONE disables the RB depth/stencil pipe completely, so both copies carry DEPTH6_32 with zero base/pitch.
+            regs(sZs, REG_A6XX_RB_DEPTH_BUFFER_INFO, {A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH6_32), 0, 0, 0, 0, 0});
+            reg(sZs, REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO, A6XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH6_32));
+            regs(sZs, REG_A6XX_RB_DEPTH_FLAG_BUFFER_BASE, {0, 0, 0});
+        } else if (o.zsNone) {
+            regs(sZs, REG_A6XX_RB_DEPTH_BUFFER_INFO, {A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH6_NONE), 0, 0, 0, 0, 0});
+            reg(sZs, REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO, A6XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH6_NONE));
+        }
         if (pass.stencil != nullptr) {
-            // the S8 plane as a separate stencil buffer (tu6_emit_zs's D32_SFLOAT_S8_UINT branch): SEPARATE_STENCIL, its
-            // pitch and layer, its base, BASE_GMEM 0; A6XX's RB_STENCIL_INFO has no tile field -- stencil is TILE6_3, as laid out
-            const uint64_t sb = d.gpuAddress() + d.stencilOffset();
-            regs(sZs, REG_A6XX_RB_STENCIL_INFO, {A6XX_RB_STENCIL_INFO_SEPARATE_STENCIL, uint32_t(d.stencilPitch() >> 6), uint32_t(d.stencilPlaneBytes() >> 6),
-                                                    uint32_t(sb), uint32_t(sb >> 32), gmem != nullptr ? gmem->stencilBase : 0u});
-        } else {
+            // the S8 plane as a separate stencil buffer (tu6_emit_zs): SEPARATE_STENCIL, its pitch and layer, its base,
+            // BASE_GMEM 0 in sysmem; A6XX's RB_STENCIL_INFO has no tile field -- stencil is TILE6_3, as laid out
+            const Texture& st = *pass.stencil;
+            const uint64_t sb = st.gpuAddress() + st.stencilOffset();
+            regs(sZs, REG_A6XX_RB_STENCIL_INFO, {A6XX_RB_STENCIL_INFO_SEPARATE_STENCIL, uint32_t(st.stencilPitch() >> 6), uint32_t(st.stencilPlaneBytes() >> 6),
+                                                 uint32_t(sb), uint32_t(sb >> 32), gmem != nullptr ? gmem->stencilBase : 0u});
+        } else if (o.zsNone || pass.depth != nullptr) {
             reg(sZs, REG_A6XX_RB_STENCIL_INFO, 0);
         }
     }
@@ -2023,11 +2102,12 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             for (uint32_t j = 0; j < 4 && 4 * i + j < link.cnt; j++) loc[j] = link.var[4 * i + j].loc;
             reg(sVpc, regSpVsVpcDstReg(i), spVsVpcDstReg(loc[0], loc[1], loc[2], loc[3]));
         }
+        const uint32_t clipCullMask = uint32_t(link.clipMask | link.cullMask);
         reg(sVpc, REG_A6XX_VPC_VS_PACK, vpcVsPack(link.maxLoc, link.positionLoc, link.psizeLoc));
-        reg(sVpc, REG_A6XX_VPC_VS_CLIP_CNTL, vpcVsClipCntl(0));
-        reg(sVpc, REG_A6XX_VPC_VS_CLIP_CNTL_V2, vpcVsClipCntl(0));
-        reg(sVpc, REG_A6XX_GRAS_VS_CL_CNTL, grasVsClCntl(0, 0));
-        reg(sVpc, REG_A6XX_PC_VS_OUT_CNTL, pcVsOutCntl(link.maxLoc, link.psizeLoc != kLocNone));
+        reg(sVpc, REG_A6XX_VPC_VS_CLIP_CNTL, vpcVsClipCntl(clipCullMask, link.clip0Loc, link.clip1Loc));
+        reg(sVpc, REG_A6XX_VPC_VS_CLIP_CNTL_V2, vpcVsClipCntl(clipCullMask, link.clip0Loc, link.clip1Loc));
+        reg(sVpc, REG_A6XX_GRAS_VS_CL_CNTL, grasVsClCntl(link.clipMask, link.cullMask));
+        reg(sVpc, REG_A6XX_PC_VS_OUT_CNTL, pcVsOutCntl(link.maxLoc, link.psizeLoc != kLocNone, false, false, false, clipCullMask));
         reg(sVpc, REG_A6XX_SP_VS_PRIMITIVE_CNTL, spVsPrimitiveCntl(link.cnt));
         reg(sVpc, REG_A6XX_VPC_VS_LAYER_CNTL, vpcVsLayerCntl());
         reg(sVpc, REG_A6XX_VPC_VS_LAYER_CNTL_V2, vpcVsLayerCntl());
@@ -2119,7 +2199,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // registers 0 (has_legacy_pipeline_shading_rate); GRAS_SC_CNTL for sysmem (:3351-3380); PC_PRIMITIVE_CNTL_0 0 (the
     // first vertex provokes, no restart)
     if (o.rast) {
-        reg(stream, REG_A6XX_GRAS_CL_CNTL, grasClCntl());
+        reg(stream, REG_A6XX_GRAS_CL_CNTL, grasClCntl(true, true, draw.depthClamp, draw.depthClamp, draw.depthClamp));
         reg(stream, REG_A6XX_GRAS_SU_CNTL, grasSuCntl(draw.cullMode == 1, draw.cullMode == 2, draw.winding == 0));
         reg(stream, REG_A6XX_VPC_POLYGON_MODE, A6XX_VPC_POLYGON_MODE_MODE(POLYMODE6_TRIANGLES));
         reg(stream, REG_A6XX_PC_POLYGON_MODE, A6XX_PC_POLYGON_MODE_MODE(POLYMODE6_TRIANGLES));
@@ -2179,14 +2259,18 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         // the depth test (tu6_emit_depth_stencil, tu_pipeline.cc:3300-3332: Z_READ with the test, Z_WRITE only with it)
         // and the Z mode (tu6_build_depth_plane_z_mode, tu_cmd_buffer.cc:5538-5583: LATE_Z with the test off or a kill
         // that writes depth, EARLY_Z otherwise); with no depth attachment r3d's zeros and EARLY_Z, as measured
+        const bool depthActive = depthTest && pass.depth != nullptr;
+        const bool depthWrites = depthActive && draw.depth.write;
         const bool stencilWrites = st.enabled && (st.front.writeMask != 0 || st.back.writeMask != 0);
-        const a6xx_ztest_mode zmode = pass.depth == nullptr ? A6XX_EARLY_Z
-                                      : (!depthTest && !st.enabled) || (fs.hasKill && (draw.depth.write || stencilWrites)) || fs.depthRegid != kRegidNone
+        const a6xx_ztest_mode zmode = (pass.depth == nullptr && pass.stencil == nullptr) ? A6XX_EARLY_Z
+                                      : (!depthActive && !st.enabled) || (fs.hasKill && (depthWrites || stencilWrites)) ||
+                                                (pass.depth != nullptr && fs.depthRegid != kRegidNone)
                                           ? A6XX_LATE_Z
                                           : A6XX_EARLY_Z;
         const uint32_t depthCntl = pass.depth == nullptr ? 0u
                                    : (depthTest ? A6XX_RB_DEPTH_CNTL_Z_TEST_ENABLE | A6XX_RB_DEPTH_CNTL_Z_READ_ENABLE : 0u) |
                                          (depthTest && draw.depth.write ? A6XX_RB_DEPTH_CNTL_Z_WRITE_ENABLE : 0u) |
+                                         (draw.depthClamp ? A6XX_RB_DEPTH_CNTL_Z_CLAMP_ENABLE : 0u) |
                                          A6XX_RB_DEPTH_CNTL_ZFUNC(adreno_compare_func(draw.depth.compare));
         regs(stream, REG_A6XX_RB_DEPTH_PLANE_CNTL, {A6XX_RB_DEPTH_PLANE_CNTL_Z_MODE(zmode), depthCntl});   // ..., RB_DEPTH_CNTL
         regs(stream, REG_A6XX_GRAS_SU_DEPTH_CNTL, {depthTest && pass.depth != nullptr ? A6XX_GRAS_SU_DEPTH_CNTL_Z_TEST_ENABLE : 0u,
@@ -2277,7 +2361,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         stream.packet(pm4::kWaitMemWrites, nullptr, 0);
     }
     if (whole) {
-        passTail(stream, table, o, pass.depth != nullptr);
+        passTail(stream, table, o, pass.depth != nullptr || pass.stencil != nullptr);
     }
     return true;
 }
@@ -2311,7 +2395,7 @@ bool encodeBegin(pm4::Stream& stream, const RenderPass& pass, uint64_t table, ui
     return true;
 }
 
-void encodeEnd(pm4::Stream& stream, const RenderPass& pass, uint64_t table, const Options& o) { passTail(stream, table, o, pass.depth != nullptr); }
+void encodeEnd(pm4::Stream& stream, const RenderPass& pass, uint64_t table, const Options& o) { passTail(stream, table, o, pass.depth != nullptr || pass.stencil != nullptr); }
 
 void flushCcu(pm4::Stream& stream, uint64_t table, bool cacheFlush) {
     stream.waitForIdle();
@@ -2353,8 +2437,12 @@ bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t
             return refuse(why, which + " loaded or stored: GMEM keeps a depth in the bins alone (DontCare or Clear, then DontCare)");
         }
     }
-    if (pass.stencil != nullptr && (pass.stencil != pass.depth || pass.stencilLoad == LoadAction::kLoad || pass.stencilStore != StoreAction::kDontCare)) {
-        return refuse(why, "the stencil attachment loaded or stored, or not the depth texture's S8 plane: GMEM keeps a stencil in the bins alone");
+    if (pass.stencil != nullptr) {
+        const Texture& st = *pass.stencil;
+        const bool okStandalone = st.info().stencil && !st.info().depth && st.samples() == S && st.width() == W && st.height() == H;
+        if ((pass.stencil != pass.depth && !okStandalone) || pass.stencilLoad == LoadAction::kLoad || pass.stencilStore != StoreAction::kDontCare) {
+            return refuse(why, "the stencil attachment loaded or stored, or not matching the pass: GMEM keeps a stencil in the bins alone");
+        }
     }
     uint32_t bytes = 0;   // a pixel's, every attachment's together
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
@@ -2698,7 +2786,7 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
                                                      A6XX_RB_BLIT_FLAG_DST_PITCH_PITCH(t.flagPitch()) | A6XX_RB_BLIT_FLAG_DST_PITCH_ARRAY_PITCH(t.flagLayerSize() >> 2)});
         } else {
             regs(stream, REG_A6XX_RB_BLIT_DST_INFO,
-                 {rbBlitDstInfo(colorFmt(f), TILE6_LINEAR, f.swap) | samples, uint32_t(base), uint32_t(base >> 32), uint32_t(t.level(level).pitch) >> 6});
+                 {rbBlitDstInfo(colorFmt(f), TILE6_LINEAR, colorSwap(f)) | samples, uint32_t(base), uint32_t(base >> 32), uint32_t(t.level(level).pitch) >> 6});
             regs(stream, REG_A6XX_RB_BLIT_FLAG_DST, {0, 0, 0});
         }
         reg(stream, REG_A6XX_RB_BLIT_BASE_GMEM, plan.base[i]);
@@ -2949,7 +3037,7 @@ bool encodeClear(pm4::Stream& stream, const RenderPass& pass, uint64_t table, ui
     passStart(stream, windowOf(pass).first, windowOf(pass).second, table, o);
     clearAll(stream, pass, clears, table);
     zsClears(stream, pass, table);
-    passTail(stream, table, o, pass.depth != nullptr);
+    passTail(stream, table, o, pass.depth != nullptr || pass.stencil != nullptr);
     return true;
 }
 
@@ -2958,8 +3046,80 @@ uint32_t halfBitsOf(float f) { return halfOf(f); }
 bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, BlitRect s, const Texture& dst, uint32_t dstLevel, BlitRect d, bool linear,
                 uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o) {
     const FormatInfo &sf = src.info(), &df = dst.info();
-    if (sf.depth || df.depth) {
-        return refuse(why, std::string("a copy of a ") + (sf.depth ? sf.name : df.name) + " texture: a depth texture is tiled, the 2D copy is written for linear ones");
+    const bool depthAspect = o.blitAspect == 1;
+    const bool stencilAspect = o.blitAspect == 2;
+    if (depthAspect || stencilAspect) {
+        if (src.samples() != 1 || dst.samples() != 1 || linear || o.rotate2d != 0 || s.w != d.w || s.h != d.h) {
+            return refuse(why, "a depth or stencil plane copy must be 1x, unfiltered, unrotated and pixel for pixel");
+        }
+        if (depthAspect) {
+            const bool sOk = sf.depth || sf.format == PixelFormat::kR32Float;
+            const bool dOk = df.depth || df.format == PixelFormat::kR32Float;
+            if (!sOk || !dOk) {
+                return refuse(why, std::string("a depth plane copy from ") + sf.name + " to " + df.name + ": depth or R32Float is required");
+            }
+        } else {
+            const bool sOk = sf.stencil || sf.format == PixelFormat::kR8Uint;
+            const bool dOk = df.stencil || df.format == PixelFormat::kR8Uint;
+            if (!sOk || !dOk) {
+                return refuse(why, std::string("a stencil plane copy from ") + sf.name + " to " + df.name + ": stencil or R8Uint is required");
+            }
+            if ((sf.stencil && srcLevel != 0) || (df.stencil && dstLevel != 0)) {
+                return refuse(why, "a stencil plane copy is served for mip level 0 alone");
+            }
+        }
+        if (srcLevel >= src.levels() || dstLevel >= dst.levels()) {
+            return refuse(why, "a copy from mip level " + n(srcLevel) + " of " + n(src.levels()) + " into level " + n(dstLevel) + " of " + n(dst.levels()));
+        }
+        const TextureLevel SL = src.level(srcLevel), DL = dst.level(dstLevel);
+        auto inside = [](const BlitRect& r, const TextureLevel& l) { return r.w != 0 && r.h != 0 && uint64_t(r.x) + r.w <= l.width && uint64_t(r.y) + r.h <= l.height; };
+        if (!inside(s, SL) || !inside(d, DL)) {
+            return refuse(why, "a depth/stencil copy rectangle lies outside its level or is empty");
+        }
+        const bool srcTiled = depthAspect ? sf.depth : sf.stencil;
+        const bool dstTiled = depthAspect ? df.depth : df.stencil;
+        const a6xx_format fmt = depthAspect ? FMT6_32_FLOAT : FMT6_8_UINT;
+        const uint32_t ifmt = depthAspect ? R2D_FLOAT32 : R2D_INT8;
+        const uint64_t from = (stencilAspect && sf.stencil) ? (src.gpuAddress() + src.stencilOffset()) : src.levelAddress(srcLevel);
+        const uint64_t to = (stencilAspect && df.stencil) ? (dst.gpuAddress() + dst.stencilOffset()) : dst.levelAddress(dstLevel);
+        const uint64_t srcPitch = (stencilAspect && sf.stencil) ? src.stencilPitch() : SL.pitch;
+        const uint64_t dstPitch = (stencilAspect && df.stencil) ? dst.stencilPitch() : DL.pitch;
+        tableStart(tableCpu);
+        passStart(stream, DL.width, DL.height, table, o);
+        const uint32_t blit = rb2dBlitCntlCopy(fmt, ifmt);
+        reg(stream, REG_A6XX_RB_2D_UNKNOWN_8C01, 0);
+        reg(stream, REG_A6XX_RB_2D_BLIT_CNTL, blit);
+        reg(stream, REG_A6XX_GRAS_2D_BLIT_CNTL, blit);
+        reg(stream, REG_A6XX_SP_2D_DST_FORMAT, sp2dDstFormat(fmt, false, stencilAspect, false));
+        regs(stream, REG_A6XX_GRAS_2D_SRC_TL_X, {gras2dSrc(s.x), gras2dSrc(s.x + s.w - 1), gras2dSrc(s.y), gras2dSrc(s.y + s.h - 1), regXY(d.x, d.y),
+                                                regXY(d.x + d.w - 1, d.y + d.h - 1)});
+        uint32_t srcInfo = sp2dSrcInfo(fmt, WZYX, false, false);
+        if (srcTiled) {
+            srcInfo = (srcInfo & ~A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK) |
+                      field(TILE6_3, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK);
+        }
+        regs(stream, REG_A6XX_SP_PS_2D_SRC_INFO, {srcInfo, sp2dSrcSize(SL.width, SL.height), uint32_t(from), uint32_t(from >> 32), sp2dSrcPitch(uint32_t(srcPitch))});
+        regs(stream, REG_A6XX_SP_PS_2D_SRC_FLAGS, {0, 0, 0});
+        regs(stream, REG_A6XX_RB_2D_DST_INFO, {rb2dDstInfo(fmt, dstTiled ? TILE6_3 : TILE6_LINEAR, WZYX, false), uint32_t(to), uint32_t(to >> 32),
+                                                A6XX_RB_2D_DST_PITCH(uint32_t(dstPitch))});
+        regs(stream, REG_A6XX_RB_2D_DST_FLAGS, {0, 0, 0});
+        command1(stream, CP_BLIT, cpBlit0(BLIT_OP_SCALE));
+        eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableClearFlushAt, kClearFlushValue, false);
+        waitForWord(stream, table + kTableClearFlushAt, kClearFlushValue);
+        event(stream, PC_CCU_INVALIDATE_COLOR);
+        if (dstTiled) {
+            eventTimestamp(stream, PC_CCU_FLUSH_DEPTH_TS, table + kTableDepthClearDepthFlushAt, kDepthClearDepthFlushValue, false);
+            waitForWord(stream, table + kTableDepthClearDepthFlushAt, kDepthClearDepthFlushValue);
+            event(stream, PC_CCU_INVALIDATE_DEPTH);
+        }
+        stream.waitForIdle();
+        Options blitEnd = o;
+        blitEnd.tailCcuFlush = false;
+        passTail(stream, table, blitEnd, false);
+        return true;
+    }
+    if (sf.depth || df.depth || sf.stencil || df.stencil) {
+        return refuse(why, std::string("a copy of a ") + ((sf.depth || sf.stencil) ? sf.name : df.name) + " texture: a depth texture is tiled, the 2D copy is written for linear ones");
     }
     // A compressed texture on either side (UBWC, read and written by the 2D engine through its flag buffer as turnip's
     // r2d_src and r2d_dst do over a UBWC view): a copy of its own format, pixel for pixel, of its one level -- or a
@@ -3014,16 +3174,19 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
     // for 1, 2 and 4 bytes (a unorm8 copy is exact), 32-bit uint pairs and quads for 8 and 16. RGBA8Snorm and
     // RGBA16Unorm, which Resident Evil 4 uploads, go that way; nothing about them is converted, so nothing can be wrong.
     a6xx_format srcFmt = sf.fmt6, dstFmt = colorFmt(df);
-    a3xx_color_swap srcSwap = sf.swap, dstSwap = df.swap;
+    a3xx_color_swap srcSwap = sf.swap, dstSwap = colorSwap(df);
     bool dstInt = df.element == kElemInt, dstUint = df.element == kElemUint;
     uint32_t ifmt;
     switch (df.fmt6) {
-    case FMT6_A8_UNORM: case FMT6_8_UNORM: case FMT6_8_8_UNORM: case FMT6_8_8_8_8_UNORM: case FMT6_5_6_5_UNORM: case FMT6_5_5_5_1_UNORM:
+    case FMT6_A8_UNORM: case FMT6_8_UNORM: case FMT6_8_8_UNORM: case FMT6_8_8_8_8_UNORM:
+    case FMT6_4_4_4_4_UNORM: case FMT6_5_6_5_UNORM: case FMT6_5_5_5_1_UNORM: case FMT6_1_5_5_5_UNORM:
         ifmt = R2D_UNORM8;
         break;
     case FMT6_16_FLOAT: case FMT6_16_16_FLOAT: case FMT6_16_16_16_16_FLOAT: case FMT6_11_11_10_FLOAT: case FMT6_10_10_10_2_UNORM: ifmt = R2D_FLOAT16; break;
     case FMT6_32_FLOAT: case FMT6_32_32_FLOAT: case FMT6_32_32_32_32_FLOAT: ifmt = R2D_FLOAT32; break;
-    case FMT6_32_UINT: case FMT6_32_32_32_32_UINT: ifmt = R2D_INT32; break;
+    case FMT6_8_UINT: case FMT6_8_SINT: case FMT6_8_8_UINT: case FMT6_8_8_SINT: case FMT6_8_8_8_8_UINT: case FMT6_8_8_8_8_SINT: ifmt = R2D_INT8; break;
+    case FMT6_16_UINT: case FMT6_16_SINT: case FMT6_16_16_UINT: case FMT6_16_16_SINT: case FMT6_16_16_16_16_UINT: case FMT6_16_16_16_16_SINT: ifmt = R2D_INT16; break;
+    case FMT6_32_UINT: case FMT6_32_SINT: case FMT6_32_32_UINT: case FMT6_32_32_SINT: case FMT6_32_32_32_32_UINT: case FMT6_32_32_32_32_SINT: ifmt = R2D_INT32; break;
     default: {
         const uint32_t bpp = df.bytesPerPixel;
         if (scaled || linear || src.samples() != 1 || sf.bytesPerPixel != bpp || df.blockW != 1 || sf.blockW != 1 ||
@@ -3623,10 +3786,12 @@ bool CommandBuffer::appendGrouped(pm4::Stream& to, const pm4::Stream& from, cons
 }
 
 bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const Draw& d, const Bindings& vsBindings, const Bindings& fsBindings,
-                         const render::Options& options) {
+                         const render::Options& optionsIn) {
     if (status_ > kEnqueued) {
         return fail("draw after commit");
     }
+    render::Options options = optionsIn;
+    if (zeroMissingUbos_) options.zeroMissingUbos = true;
     // A compressed texture whose rows this processor changed since the GPU last copied them in (Texture::staging): the
     // copy first, by the 2D engine into the UBWC layout, in a pass of its own before this draw's
     if (!freshen(vsBindings, options) || !freshen(fsBindings, options)) return false;
@@ -4359,7 +4524,7 @@ bool CommandBuffer::generateMipmaps(const Texture& t, const render::Options& opt
 
 // every attachment of a pass, used for writing and kept until completion
 void CommandBuffer::useAttachments(const RenderPass& pass) {
-    for (const Texture* t : {pass.color0, pass.depth}) {
+    for (const Texture* t : {pass.color0, pass.depth, pass.stencil}) {
         if (t == nullptr) continue;
         use(*t->buffer(), true);
         keep(t->buffer());
@@ -4718,7 +4883,7 @@ bool CommandBuffer::clear(const RenderPass& pass, const render::Options& options
     ccuSysmem_ = true;
     counts_.clears++;
     {
-        const Texture* first = pass.color0 != nullptr ? pass.color0 : pass.depth;
+        const Texture* first = pass.color0 != nullptr ? pass.color0 : (pass.depth != nullptr ? pass.depth : pass.stencil);
         stampStart(kPassClear, first ? first->width() : 0, first ? first->height() : 0);
     }
     appendStream(stream_, added);

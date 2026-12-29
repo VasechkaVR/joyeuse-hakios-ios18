@@ -34,6 +34,8 @@ namespace arcturus::engine {
 enum class PixelFormat : uint32_t {
     kA8Unorm = 1,
     kB5G6R5Unorm = 40,     // packed in 16 bits, named from the low bits as Gallium names them: B in 0..4, R in 11..15
+    kA1BGR5Unorm = 41,     // A in 0, B in 1..5, G 6..10, R 11..15 (Gallium's A1B5G5R5_UNORM)
+    kABGR4Unorm = 42,      // A in 0..3, B 4..7, G 8..11, R 12..15 (Gallium's A4B4G4R4_UNORM)
     kBGR5A1Unorm = 43,     // B in 0..4, G 5..9, R 10..14, A 15 (CoreAnimation backs some layers with it)
     kR8Unorm = 10,
     // the integer and signed-normalised colour formats, one to four channels: each one FMT6 to the TP, the RB and the
@@ -76,10 +78,12 @@ enum class PixelFormat : uint32_t {
     kRGBA16Float = 115,
     kRG11B10Float = 92,
     kRGB10A2Unorm = 90,    // red in the low 10 bits, alpha in the top 2 (Gallium's R10G10B10A2_UNORM)
+    kRGB9E5Float = 93,     // shared-exponent 9/9/9/5 unsigned float, sampled alone (MTLPixelFormatRGB9E5Float)
     kBGR10A2Unorm = 94,    // blue in the low 10 bits (B10G10R10A2_UNORM): the same layout, the swap WXYZ    // three unsigned floats packed in 32 bits, red in the low 11 (Gallium's R11G11B10_FLOAT): an HDR target
     kRGBA32Uint = 123,
     kRGBA32Float = 125,
     kDepth32Float = 252,   // a depth attachment only: tiled (TILE6_3), since the hardware has no linear depth buffer
+    kStencil8 = 253,       // standalone S8 stencil plane: tiled (TILE6_3), FMT6_8_UINT, 1 byte per sample
     kDepth32FloatStencil8 = 260,
     kX32Stencil8 = 261,    // a view of a Depth32Float_Stencil8 texture's S8 plane, sampled as a uint: Texture::view alone   // the same depth plane and a separate S8 plane after it (turnip's D32_SFLOAT_S8_UINT)
     // Metal's private 500, the format CoreAnimation asks for over a '420f' or '420v' IOSurface (a decoded photo): both
@@ -197,6 +201,11 @@ struct FormatInfo {
     // PVRTC1 at 2 or 4 bits a texel: stored as the RGBA8 it decodes to, the processor decoding a whole level when it is
     // written (decodePvrtc), since no A6xx unit reads it; 0 for every other format
     uint32_t pvrtcBpp = 0;
+    // sampled-only uncompressed colour format (e.g. RGB9E5Float: _T_ in fd6_format_table.c, not writable or renderable)
+    bool sampledOnly = false;
+    // RB/2D destination swap when it differs from linear TP swap (A1B5G5R5_UNORM: WXYZ to TP, XYZW to RB)
+    bool hasRbSwap = false;
+    a6xx::a3xx_color_swap rbSwap = a6xx::WZYX;
 };
 // PVRTC1 data of a W x H level (BPP 2 or 4) into W x H RGBA8 texels, row after row
 void decodePvrtc(const uint8_t* data, uint32_t w, uint32_t h, uint32_t bpp, uint8_t* rgba);
@@ -357,7 +366,7 @@ public:
     // the descriptor a sam/isaml reads this texture through: TYPE 2D, PITCHALIGN log2(cpp), MIPLVLS 0, SAMPLES one,
     // DEPTH 1, ARRAY_PITCH the layer's bytes, the format's swap and swizzle (fd6_view.c:232-250)
     // (with mip levels: all of them, MIPLVLS levels - 1 and the layer the whole of them, fd6_view.c:232-250)
-    a6xx::TexConst sampledDescriptor() const;
+    a6xx::TexConst sampledDescriptor(bool cubeAsArray = false) const;
     // ...of mip level L alone: what a framebuffer fetch reads of an attachment drawn at that level
     a6xx::TexConst levelDescriptor(uint32_t level) const;
     // the descriptor a stib/ldib addresses it through, at IBO slot numSsbos + index: the same without PITCHALIGN,

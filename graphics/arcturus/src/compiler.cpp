@@ -243,8 +243,23 @@ bool walkTextures(nir_shader* nir, Kernel& k, uint32_t* highestSampler, std::str
                         return refuse(why, name + " both samples and stores through texture " + std::to_string(tex->texture_index));
                     }
                     t->kind = kTexSampled;
+                    bool isArray = tex->is_array;
+                    uint8_t cubeAsArray = 0;
+                    if (tex->op == nir_texop_txf && tex->sampler_dim == GLSL_SAMPLER_DIM_2D && tex->is_array && info != nullptr) {
+                        for (unsigned r = 0; r < info->num_resources; r++) {
+                            const air_resource& res = info->resources[r];
+                            if (res.kind == AIR_RESOURCE_TEXTURE && res.index == tex->texture_index && res.type_name != nullptr &&
+                                strstr(res.type_name, "texturecube") != nullptr) {
+                                dim = kTexDimCube;
+                                isArray = strstr(res.type_name, "cube_array") != nullptr;
+                                cubeAsArray = 1;
+                                break;
+                            }
+                        }
+                    }
                     t->dim = dim;
-                    t->isArray = tex->is_array ? 1 : 0;
+                    t->isArray = isArray ? 1 : 0;
+                    if (cubeAsArray) t->cubeAsArray = 1;
                     // a query's result is an integer whatever the texture holds (txs, query_levels...): the class comes
                     // from what reads its texels, as the fixture writer takes it
                     if (!nir_tex_instr_is_query(tex)) t->element = elementOf(tex->dest_type);
@@ -348,6 +363,7 @@ struct Translation {
     uint32_t* bin = nullptr;              // the assembled binary (ralloc'd under the variant)
     uint8_t fbTargets[kMaxTextureSlots] = {};   // lowerFbRead's slots: n + 1 where colour attachment n is read
     uint32_t fbSamples = 1;               // the samples of the targets those slots read (compileStage's FB_SAMPLES)
+    uint32_t vsFloatAttrMask = 0;         // bit loc = 1 iff VS [[attribute(loc)]] has float/half NIR variable type
     Translation() = default;
     Translation(const Translation&) = delete;
     Translation& operator=(const Translation&) = delete;
@@ -929,6 +945,7 @@ bool lowerUclz(nir_builder* b, nir_instr* instr, void*) {
     } else {
         r = clz32(x);
     }
+    if (r->bit_size != alu->def.bit_size) r = nir_u2uN(b, r, alu->def.bit_size);
     nir_def_replace(&alu->def, r);
     return true;
 }
@@ -1084,6 +1101,17 @@ bool usesSubgroup(nir_shader* nir) {
 bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     ir3_compiler* compiler = theCompiler();
     nir_shader* nir = t.nir;
+    if (nir->info.stage == MESA_SHADER_VERTEX) {
+        t.vsFloatAttrMask = 0;
+        nir_foreach_shader_in_variable(var, nir) {
+            if (var->data.location >= VERT_ATTRIB_GENERIC0 && var->data.location < VERT_ATTRIB_GENERIC0 + 31) {
+                const glsl_type* base = glsl_without_array(var->type);
+                if (glsl_type_is_float_16_32_64(base)) {
+                    t.vsFloatAttrMask |= 1u << (var->data.location - VERT_ATTRIB_GENERIC0);
+                }
+            }
+        }
+    }
     // what the consumer owes before ir3: the front end emits NIR's own system values, as the SPIR-V one does
     nir_lower_system_values(nir);
     nir_lower_compute_system_values(nir, nullptr);   // a no-op outside compute, run for every stage as ir3_cmdline.c runs it
@@ -1436,6 +1464,7 @@ bool fillStage(Translation& t, const OutputClasses& oc, Stage& s, std::string* w
     s.instanceIdRegid = ir3_find_sysval_regid(v, SYSTEM_VALUE_INSTANCE_ID);
     s.clipMask = v->clip_mask;
     s.cullMask = v->cull_mask;
+    s.floatAttrMask = t.vsFloatAttrMask;
     // --- a fragment stage ---
     s.totalIn = v->total_in;
     s.fragCoordRegid = ir3_find_sysval_regid(v, SYSTEM_VALUE_FRAG_COORD);
@@ -1525,6 +1554,7 @@ std::unique_ptr<CompiledKernel> compileAirOnce(const void* bitcode, size_t size,
     out->numThreadgroupArgs = t.info.num_threadgroup_args;
     out->threadgroupBasesUbo = t.info.threadgroup_bases_ubo;
     out->runtimeAddressBindings.assign(t.info.runtime_address_bindings, t.info.runtime_address_bindings + t.info.num_runtime_addresses);
+    out->hasGridConstants = t.info.has_grid_constants;
     return out;
 }
 
@@ -2347,7 +2377,7 @@ std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size
     auto out = std::make_unique<CompiledStage>();
     // read off the NIR before any lowering touches it: the textures the instructions address and the outputs' classes
     uint32_t highestSampler = 0;
-    if (!walkTextures(t.nir, out->stage.k, &highestSampler, why)) return nullptr;
+    if (!walkTextures(t.nir, out->stage.k, &highestSampler, why, &t.info)) return nullptr;
     OutputClasses classes;
     if (!walkOutputClasses(t.nir, classes, why)) return nullptr;
     out->writesMemory = writesMemoryOf(t.nir);
@@ -2382,14 +2412,9 @@ std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size
         out->stage.k.numTextureSlots = std::max(out->stage.k.numTextureSlots, i + 1);
         out->stage.fbRead = 1;
     }
-    // The varyings' names, VAR0 first. The front end records the VERTEX side as the mangled string after the
-    // air.vertex_output key ("generated(5colorDv4_f)", air_to_nir.c:2571-2573) and the FRAGMENT side as air.arg_name
-    // ("color", :2499-2511) -- two different strings for one varying, and air_shader_info has no field for the FS's
-    // mangled name (nir_air.h: air_varying holds one name). A by-name link needs the same string on both sides, so the
-    // FS's names are left EMPTY here rather than filled with a name that cannot match (the gap air-vs-fs.md names:
-    // the front end would have to record md_str(node, key + 1) for an air.fragment_input). With one varying both
-    // sides land on VAR0 by order and the link is by slot (render::link), which is what the milestone needs.
-    if (out->stage.kind == kStageVertex) {
+    // The varyings' names, VAR0 first, on both VS and FS (air_to_nir.c records the same metadata string
+    // after air.vertex_output / air.fragment_input, e.g. "user(TEXCOORD2)" or "generated(5colorDv4_f)").
+    if (out->stage.kind == kStageVertex || out->stage.kind == kStageFragment) {
         for (unsigned i = 0; i < t.info.num_varyings; i++) {
             const air_varying& var = t.info.varyings[i];
             if (var.slot < VARYING_SLOT_VAR0 || var.slot >= VARYING_SLOT_VAR0 + 32) continue;
@@ -2399,6 +2424,25 @@ std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size
         }
     }
     return out;
+}
+
+bool varyingNamesMatch(const std::string& a, const std::string& b) {
+    if (a == b) return true;
+    constexpr const char* kGen = "generated(";
+    if (a.compare(0, 10, kGen) == 0 && b.compare(0, 10, kGen) == 0) {
+        auto memberIdent = [](const std::string& s) -> std::string {
+            size_t p = 10, len = 0;
+            while (p < s.size() && s[p] >= '0' && s[p] <= '9') {
+                len = len * 10 + size_t(s[p] - '0');
+                p++;
+            }
+            if (len == 0 || p + len > s.size()) return {};
+            return s.substr(p, len);
+        };
+        const std::string ia = memberIdent(a), ib = memberIdent(b);
+        return !ia.empty() && ia == ib;
+    }
+    return false;
 }
 }  // namespace
 
@@ -2486,9 +2530,29 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
                         " + " + std::to_string(F.k.constlen) + "): the pipeline has " + std::to_string(kMaxConstPipeline) + " (ir3_compiler.c max_const_pipeline)");
         return nullptr;
     }
+    // --- match varyings by name when both stages carry varying metadata (Metal [[user(...)]] / struct member names) ---
+    Stage mappedF = F;
+    if (!vs->varyingNames.empty() && !fs->varyingNames.empty()) {
+        bool anyMatched = false;
+        Stage cand = F;
+        for (uint32_t i = 0; i < cand.numInputs; i++) {
+            StageInput& in = cand.inputs[i];
+            if (!in.bary || in.slot < VARYING_SLOT_VAR0) continue;
+            const size_t fi = size_t(in.slot - VARYING_SLOT_VAR0);
+            if (fi >= fs->varyingNames.size() || fs->varyingNames[fi].empty()) continue;
+            for (size_t vi = 0; vi < vs->varyingNames.size(); vi++) {
+                if (!vs->varyingNames[vi].empty() && varyingNamesMatch(vs->varyingNames[vi], fs->varyingNames[fi])) {
+                    in.slot = uint8_t(VARYING_SLOT_VAR0 + vi);
+                    anyMatched = true;
+                    break;
+                }
+            }
+        }
+        if (anyMatched) mappedF = cand;
+    }
     // --- the link, ours, then held to Mesa's own ir3_link_shaders over the same two tables ---
     auto out = std::make_unique<CompiledProgram>();
-    if (!render::link(V, F, &out->program.link, why)) return nullptr;
+    if (!render::link(V, mappedF, &out->program.link, why)) return nullptr;
     {
         // ir3_link_shaders (ir3_shader.h:1311-1361) reads inputs[], inputs_count, outputs[], outputs_count and total_in,
         // which the Stage copied from the real variants verbatim (fillStage; compiler_test holds the copies to the
@@ -2520,7 +2584,7 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
         static_assert(sizeof(ir3_shader_variant) < 65536, "two variants fit on the stack");
         ir3_shader_variant mv{}, mf{};
         fill(V, mv);
-        fill(F, mf);
+        fill(mappedF, mf);
         ir3_shader_linkage ml{};
         ir3_link_shaders(&ml, &mv, &mf, true);
         // the varmask as fd6 takes it, before the position (fd6_program.cc:654-658; src/link.cpp says why)
@@ -2530,6 +2594,24 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
         // and the point size after it, which turnip adds itself (tu6_emit_vpc, tu_pipeline.cc:944-947), not ir3_link_shaders
         if (V.pointSizeRegid != a6xx::kRegidNone) {
             ir3_link_add(&ml, VARYING_SLOT_PSIZ, uint8_t(V.pointSizeRegid), 0x1, uint8_t(ml.max_loc));
+        }
+        // and clip/cull distances not read by the FS (tu6_emit_vpc, tu_pipeline.cc:949-962)
+        const uint8_t clipCullMask = V.clipMask | V.cullMask;
+        if (clipCullMask != 0) {
+            auto findVsOut = [&](uint8_t slot) -> uint32_t {
+                for (uint32_t i = 0; i < V.numOutputs; i++) {
+                    if (V.outputs[i].slot == slot) return V.outputs[i].regid;
+                }
+                return a6xx::kRegidNone;
+            };
+            const uint32_t clip0Regid = findVsOut(VARYING_SLOT_CLIP_DIST0);
+            const uint32_t clip1Regid = findVsOut(VARYING_SLOT_CLIP_DIST1);
+            if (ml.clip0_loc == 0xff && clip0Regid != a6xx::kRegidNone && (clipCullMask & 0xf) != 0) {
+                ir3_link_add(&ml, VARYING_SLOT_CLIP_DIST0, uint8_t(clip0Regid), clipCullMask & 0xf, uint8_t(ml.max_loc));
+            }
+            if (ml.clip1_loc == 0xff && clip1Regid != a6xx::kRegidNone && (clipCullMask >> 4) != 0) {
+                ir3_link_add(&ml, VARYING_SLOT_CLIP_DIST1, uint8_t(clip1Regid), clipCullMask >> 4, uint8_t(ml.max_loc));
+            }
         }
         const Linkage& l = out->program.link;
         std::string differs;
@@ -2554,7 +2636,7 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
     out->fs = fs;
     out->name = vs->name + "+" + fs->name;
     out->program.vs = V;
-    out->program.fs = F;
+    out->program.fs = mappedF;
     out->program.fsIboBase = fs->iboBase;
     out->program.ssboWrites = uint8_t((vs->writesMemory ? 1 : 0) | (fs->writesMemory ? 2 : 0));
     out->program.name = out->name.c_str();

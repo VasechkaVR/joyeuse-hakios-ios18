@@ -155,9 +155,15 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     }
     for (uint32_t u = 0; u < k.numUbos; u++) {
         if (bindings.threadgroupBasesUbo != 0 && u == bindings.threadgroupBasesUbo - 1) {
-            // the threadgroup bases: pushed into the constants below (the range must be there), no buffer behind them
-            ubos.push_back(0);
-            ubos.push_back(0);
+            // runtime constants / threadgroup bases: also written into the dispatch table's tail so an ldc works even
+            // when ir3 does not push the range (or DCEs it)
+            memset(tableCpu + kTableRtConstsAt, 0, 128);
+            const size_t nwords = std::min<size_t>(bindings.threadgroupBases.size(), 32);
+            if (nwords != 0) memcpy(tableCpu + kTableRtConstsAt, bindings.threadgroupBases.data(), nwords * sizeof(uint32_t));
+            uint32_t d[2];
+            uboDescriptor(table + kTableRtConstsAt, 8, d);
+            ubos.push_back(d[0]);
+            ubos.push_back(d[1]);
             continue;
         }
         if (k.constantDataUbo != 0 && u == k.constantDataUbo - 1) {
@@ -221,10 +227,10 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
             return refuse(why, std::string(k.name) + ": no texture bound at index " + n(i));
         }
         const Texture* tex = bindings.textures[i];
-        // an image is stored through storageDescriptor, which knows the 2D, 2D-array and 3D layouts (and a cube's
-        // faces, but Metal has no writable cube in a kernel's signature that reaches here as one); a sampled texture is
-        // read through the same descriptor a draw uses, so every type a draw takes
-        const bool storable = tex->type() == TextureType::k2D || tex->type() == TextureType::k2DArray || tex->type() == TextureType::k3D;
+        // an image is stored through storageDescriptor, which knows 2D, 2D-array, 3D, cube and cube-array layouts;
+        // a sampled texture is read through the same descriptor a draw uses, so every type a draw takes
+        const bool storable = tex->type() == TextureType::k2D || tex->type() == TextureType::k2DArray || tex->type() == TextureType::k3D ||
+                              tex->type() == TextureType::kCube || tex->type() == TextureType::kCubeArray;
         if (!tex->isShaped(t) || (t.kind == kTexImage && !storable)) {
             return refuse(why, std::string(k.name) + " addresses texture " + n(i) + " as " + dimName(t) + (t.kind == kTexImage ? " image" : "") +
                                    "; texture " + n(i) + " is of type " + n(uint32_t(tex->type())) +
@@ -321,13 +327,19 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     if (numTex != 0) {
         memset(tableCpu + kTableTexConstAt, 0, kMaxTextureSlots * 64);   // an unaddressed slot is a zero descriptor, Gallium's dummy_view
         memset(tableCpu + kTableTexSampAt, 0, kMaxTextureSlots * 16);    // ... and dummy_sampler
+        bool anySampled = false, all32BitFloat = true;
         for (uint32_t t = 0; t < numTex; t++) {
             if (k.textures[t].kind != kTexSampled) continue;
             const Texture* tex = nullptr;
             if (!boundTexture(t, &tex)) {
                 return false;
             }
-            TexConst d = tex->sampledDescriptor();
+            anySampled = true;
+            const PixelFormat pf = tex->info().format;
+            if (pf != PixelFormat::kR32Float && pf != PixelFormat::kRG32Float && pf != PixelFormat::kRGBA32Float) {
+                all32BitFloat = false;
+            }
+            TexConst d = tex->sampledDescriptor(k.textures[t].cubeAsArray != 0);
             memcpy(tableCpu + kTableTexConstAt + 64 * t, d.dword, sizeof d.dword);
         }
         // at least one sampler descriptor whenever textures are loaded: an isaml (texture.read) names s#0 and reads no
@@ -341,7 +353,17 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
             if (m >= bindings.samplers.size() || bindings.samplers[m] == nullptr) {
                 return refuse(why, std::string(k.name) + ": no sampler bound at index " + n(m));
             }
-            memcpy(tableCpu + kTableTexSampAt + 16 * m, bindings.samplers[m]->words, 16);
+            uint32_t sw[4];
+            memcpy(sw, bindings.samplers[m]->words, 16);
+            // Apple GPUs without 32-bit float filtering (supports32BitFloatFiltering == NO) sample
+            // 32-bit float textures as nearest even when a linear sampler is bound (MPSImageBilinearScale
+            // relies on this in its 4-tap bilinear_scale_{r,rgba}_fp32 kernels).
+            if (anySampled && all32BitFloat) {
+                sw[0] &= ~(A6XX_TEX_SAMP_0_XY_MAG__MASK | A6XX_TEX_SAMP_0_XY_MIN__MASK |
+                           A6XX_TEX_SAMP_0_ANISO__MASK | A6XX_TEX_SAMP_0_MIPFILTER_LINEAR_NEAR);
+                sw[2] &= ~A6XX_TEX_SAMP_2_CHROMA_LINEAR;
+            }
+            memcpy(tableCpu + kTableTexSampAt + 16 * m, sw, 16);
         }
     }
 
@@ -364,12 +386,17 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
             imm[size_t(at) + 1] = uint32_t(address >> 32);
         }
     }
+    const uint32_t totGroups[3] = {
+        bindings.totalGroups[0] != 0 ? bindings.totalGroups[0] : groups[0],
+        bindings.totalGroups[1] != 0 ? bindings.totalGroups[1] : groups[1],
+        bindings.totalGroups[2] != 0 ? bindings.totalGroups[2] : groups[2],
+    };
     if (k.numwgConstRegid != kNoConstRegid) {
         int64_t at = int64_t(k.numwgConstRegid) - int64_t(k.immediatesOffsetVec4) * 4;
         if (at < 0 || uint64_t(at) + 2 >= imm.size()) {
             return refuse(why, std::string(k.name) + ": the work group count's slot is outside its constants");
         }
-        for (int i = 0; i < 3; i++) imm[size_t(at) + i] = groups[i];
+        for (int i = 0; i < 3; i++) imm[size_t(at) + i] = totGroups[i];
         if (indirect != 0 && k.numwgConstRegid % 4 != 0) {
             // the counts reach the slot by a vec4 load of the copy (below), so the slot has to be a vec4's start
             return refuse(why, std::string(k.name) + ": its work group count is at c" + n(k.numwgConstRegid / 4) + "." + "xyzw"[k.numwgConstRegid % 4] +
@@ -382,7 +409,9 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     }
     // struct ir3_driver_params_cs (Mesa ir3_shader.h), as Gallium's ir3_build_driver_params_cs fills it: a kernel whose
     // threadgroup size is a dispatch argument reads it from here, and reads garbage if this is left out
-    uint32_t params[16] = {groups[0], groups[1], groups[2], 3, 0, 0, 0, subgroup, local[0], local[1], local[2], log2u(subgroup), 0, 0, 0, 0};
+    uint32_t params[16] = {totGroups[0], totGroups[1], totGroups[2], 3,
+                           bindings.baseGroup[0], bindings.baseGroup[1], bindings.baseGroup[2], subgroup,
+                           local[0], local[1], local[2], log2u(subgroup), 0, 0, 0, 0};
     if (k.driverParamsOffsetVec4 >= 0 && uint32_t(k.driverParamsOffsetVec4) + 4 > k.constlen) {
         return refuse(why, std::string(k.name) + ": its driver params at vec4 " + n(uint32_t(k.driverParamsOffsetVec4)) + " run past its constlen of " + n(k.constlen));
     }
@@ -459,10 +488,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         }
         ranges.push_back(std::move(g));
     }
-    if (bindings.threadgroupBasesUbo != 0 && !basesPushed) {
-        // read with an ldc instead, it would read the descriptor above, which names nothing: base 0, the first argument's bytes
-        return refuse(why, std::string(k.name) + ": ir3 did not push its threadgroup arguments' bases into its constants");
-    }
+    (void)basesPushed;
 
     // --- nothing is refused from here on: the stream, in computerator's order ---
     if (o.prelude) {
