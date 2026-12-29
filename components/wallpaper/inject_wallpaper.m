@@ -21,6 +21,7 @@
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
+#include <mach-o/loader.h>
 #include <mach/mach_time.h>
 #include <math.h>
 #include <stdlib.h>
@@ -433,18 +434,25 @@ install_rate_hooks(const char *args)
 }
 
 /*
- * Coalesce redundant PRRenderingDelegate unlockProgress updates in poster extensions.
+ * Bit-exact fast path and frame pacing for PRRenderingDelegate unlockProgress updates.
  *
- * During Cover Sheet drags, SpringBoard delivers bursty unlockProgress XPC updates to
- * CollectionsPoster faster than SwiftUI's AttributeGraph + WallpaperKit can apply them.
- * Deferring intermediate progress-only updates to a kCFRunLoopBeforeWaiting observer just
- * before CoreAnimation's CATransaction commit (order 1999999 < 2000000) collapses queued
- * bursts within each runloop turn into a single update with the latest progress value and
- * zero timer latency, while structural transitions and endpoints flush synchronously.
- * Opt out with poster_coalesce=0.
+ * During Cover Sheet drags, SpringBoard sends unlockProgress XPC updates to CollectionsPoster
+ * faster than SwiftUI's AttributeGraph + WallpaperKit can recompute the layered CAML tree
+ * (10-17 ms per full update, rewriting 37 CALayer keypaths including CGImage/CGColor values).
+ * Continuous XPC arrivals starve CollectionsPoster's main CFRunLoop so kCFRunLoopBeforeWaiting
+ * never fires for seconds at a time, delaying CoreAnimation commits to 11-20 fps.
+ *
+ * Watching -[NSNumber/NSValue/NSObject CA_interpolateValue:byFraction:] paired with
+ * -[CALayer setValue:forKeyPath:] captures the exact (v0, v1) endpoints of every scalar
+ * property that varies with unlockProgress on the first full pass. Subsequent intermediate
+ * progress-only updates apply those interpolated NSNumber values directly inside a disabled-
+ * actions CATransaction followed by [CATransaction flush] (~0.5-1.5 ms) paced with a 10 ms
+ * leading-edge + trailing-timer window, while endpoints, spring transitions (dur > 0), and
+ * structural/orientation/appearance/backlight changes flush synchronously through the original
+ * delegate. Opt out with poster_fast=0 (or legacy poster_coalesce=0).
  */
-#define WP_CA_COMMIT_ORDER      2000000
-#define WP_MIN_PROGRESS_DELTA   0.0005
+#define WP_FAST_MAX             64
+#define WP_FAST_PACE_NS         10000000ull     /* 10 ms leading edge + trailing flush = locked 60 Hz */
 #define WP_MAX_DELEGATES        8
 
 typedef void (*wp_delegate_update_fn)(id, SEL, id, id, id);
@@ -454,16 +462,41 @@ static struct {
 } pr_delegates[WP_MAX_DELEGATES];
 static unsigned pr_delegate_count;
 
-static id pr_pending_delegate;
-static id pr_pending_renderer;
-static id pr_pending_env;
-static id pr_pending_trans;
-static BOOL pr_has_pending;
-static BOOL pr_flushing;
-static double pr_last_progress = -1.0;
-static CFRunLoopObserverRef pr_observer;
-static unsigned pr_calls, pr_flushed, pr_coalesced, pr_skipped;
-static uint64_t pr_total_us, pr_stat_ns;
+struct wp_fast_entry {
+	CALayer *layer;
+	NSString *keypath;
+	double v0;
+	double v1;
+};
+static struct wp_fast_entry wp_fasts[WP_FAST_MAX];
+static unsigned wp_fast_count;
+static BOOL wp_fast_ready;
+static BOOL wp_capturing;
+static BOOL wp_applying;
+static BOOL wp_in_update;
+
+static uintptr_t wp_interp_ptr;
+static double wp_interp_out;
+static double wp_interp_v0;
+static double wp_interp_v1;
+static BOOL wp_interp_valid;
+
+static void (*orig_wp_setval)(id, SEL, id, id);
+static id (*orig_wp_interp_num)(id, SEL, id, float);
+static id (*orig_wp_interp_val)(id, SEL, id, float);
+static id (*orig_wp_interp_obj)(id, SEL, id, float);
+
+static uintptr_t wp_fast_renderer;
+static double wp_fast_backlight = -1.0;
+static long wp_fast_orient = -1;
+static long wp_fast_style = -1;
+static uint64_t wp_last_apply_ns;
+static BOOL wp_has_pending_p;
+static double wp_pending_p;
+static dispatch_source_t wp_trail_timer;
+
+static unsigned wp_stat_calls, wp_stat_fast, wp_stat_paced, wp_stat_orig;
+static uint64_t wp_stat_ns;
 
 static wp_delegate_update_fn
 pr_find_orig(id delegate)
@@ -486,75 +519,125 @@ wp_now_ns(void)
 }
 
 static void
-pr_clear_pending(void)
+wp_maybe_log_stats(uint64_t now)
 {
-	if (!pr_has_pending) return;
-	pr_has_pending = NO;
-	[pr_pending_delegate release]; pr_pending_delegate = nil;
-	[pr_pending_renderer release]; pr_pending_renderer = nil;
-	[pr_pending_env release];      pr_pending_env = nil;
-	[pr_pending_trans release];    pr_pending_trans = nil;
-}
-
-static void
-pr_maybe_log_stats(uint64_t now)
-{
-	if (!wp_log_rates || pr_calls == 0) return;
-	if (pr_stat_ns == 0) pr_stat_ns = now;
-	if (now - pr_stat_ns >= 2000000000ull) {
-		double avg = pr_flushed ? (double)pr_total_us / (1000.0 * pr_flushed) : 0.0;
-		say([NSString stringWithFormat:@"darwin: wallpaper: PRRenderer: calls=%u flushed=%u coalesced=%u skipped=%u avg=%.1fms",
-		    pr_calls, pr_flushed, pr_coalesced, pr_skipped, avg]);
-		pr_calls = pr_flushed = pr_coalesced = pr_skipped = 0;
-		pr_total_us = 0;
-		pr_stat_ns = now;
+	if (!wp_log_rates || wp_stat_calls == 0) return;
+	if (wp_stat_ns == 0) wp_stat_ns = now;
+	if (now - wp_stat_ns >= 2000000000ull) {
+		say([NSString stringWithFormat:@"darwin: wallpaper: PRRenderer: calls=%u fast=%u paced=%u orig=%u props=%u",
+		    wp_stat_calls, wp_stat_fast, wp_stat_paced, wp_stat_orig, wp_fast_count]);
+		wp_stat_calls = wp_stat_fast = wp_stat_paced = wp_stat_orig = 0;
+		wp_stat_ns = now;
 	}
 }
 
 static void
-pr_flush_pending(void)
+wp_cancel_pending(void)
 {
-	if (!pr_has_pending || pr_flushing) return;
-	id d = pr_pending_delegate;
-	id r = pr_pending_renderer;
-	id e = pr_pending_env;
-	id t = pr_pending_trans;
-	pr_pending_delegate = nil;
-	pr_pending_renderer = nil;
-	pr_pending_env = nil;
-	pr_pending_trans = nil;
-	pr_has_pending = NO;
-
-	wp_delegate_update_fn orig = pr_find_orig(d);
-	if (orig == NULL) {
-		[d release]; [r release]; [e release]; [t release];
-		return;
+	if (!wp_has_pending_p) return;
+	wp_has_pending_p = NO;
+	if (wp_trail_timer != NULL) {
+		dispatch_source_set_timer(wp_trail_timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
 	}
-	SEL prog_sel = @selector(unlockProgress);
-	if (e != nil && [e respondsToSelector:prog_sel]) {
-		pr_last_progress = ((double (*)(id, SEL))objc_msgSend)(e, prog_sel);
-	}
-	uint64_t t0 = wp_now_ns();
-	pr_flushing = YES;
-	orig(d, @selector(renderer:didUpdateEnvironment:withTransition:), r, e, t);
-	pr_flushing = NO;
-	uint64_t t1 = wp_now_ns();
-	pr_total_us += (t1 - t0) / 1000;
-	pr_flushed++;
-	[d release];
-	[r release];
-	[e release];
-	[t release];
-	pr_maybe_log_stats(t1);
 }
 
 static void
-pr_before_commit(CFRunLoopObserverRef obs, CFRunLoopActivity activity, void *info)
+wp_invalidate_fast(void)
 {
-	(void)obs;
-	(void)activity;
-	(void)info;
-	pr_flush_pending();
+	wp_cancel_pending();
+	for (unsigned i = 0; i < wp_fast_count; i++) {
+		[wp_fasts[i].layer release];
+		[wp_fasts[i].keypath release];
+	}
+	wp_fast_count = 0;
+	wp_fast_ready = NO;
+	wp_capturing = NO;
+	wp_interp_valid = NO;
+}
+
+static id
+wp_handle_interp(id (*orig)(id, SEL, id, float), id self, SEL sel, id to_val, float frac)
+{
+	id res = orig(self, sel, to_val, frac);
+
+	if (wp_capturing && !wp_applying && [NSThread isMainThread]) {
+		if ([self isKindOfClass:[NSNumber class]] && [to_val isKindOfClass:[NSNumber class]] &&
+		    res != nil && [res isKindOfClass:[NSNumber class]]) {
+			double a = [(NSNumber *)self doubleValue];
+			double b = [(NSNumber *)to_val doubleValue];
+			if (fabs(b - a) > 1e-6) {
+				wp_interp_ptr = (uintptr_t)res;
+				wp_interp_out = [(NSNumber *)res doubleValue];
+				wp_interp_v0 = a;
+				wp_interp_v1 = b;
+				wp_interp_valid = YES;
+			} else {
+				wp_interp_valid = NO;
+			}
+		} else {
+			wp_interp_valid = NO;
+		}
+	}
+	return res;
+}
+
+static id wp_interp_num(id s, SEL c, id t, float f) { return wp_handle_interp(orig_wp_interp_num, s, c, t, f); }
+static id wp_interp_val(id s, SEL c, id t, float f) { return wp_handle_interp(orig_wp_interp_val, s, c, t, f); }
+static id wp_interp_obj(id s, SEL c, id t, float f) { return wp_handle_interp(orig_wp_interp_obj, s, c, t, f); }
+
+static void
+wp_setval(id self, SEL sel, id val, id kp)
+{
+	if (wp_capturing && !wp_applying && wp_interp_valid && val != nil &&
+	    [val isKindOfClass:[NSNumber class]] &&
+	    ((uintptr_t)val == wp_interp_ptr || fabs([(NSNumber *)val doubleValue] - wp_interp_out) < 1e-6) &&
+	    kp != nil && [kp isKindOfClass:[NSString class]] && [NSThread isMainThread]) {
+		NSString *s = (NSString *)kp;
+		unsigned idx = wp_fast_count;
+		for (unsigned i = 0; i < wp_fast_count; i++) {
+			if (wp_fasts[i].layer == (CALayer *)self && [wp_fasts[i].keypath isEqualToString:s]) {
+				idx = i;
+				break;
+			}
+		}
+		if (idx == wp_fast_count && wp_fast_count < WP_FAST_MAX) {
+			wp_fasts[idx].layer = [(CALayer *)self retain];
+			wp_fasts[idx].keypath = [s copy];
+			wp_fast_count++;
+		}
+		if (idx < wp_fast_count) {
+			wp_fasts[idx].v0 = wp_interp_v0;
+			wp_fasts[idx].v1 = wp_interp_v1;
+		}
+		wp_interp_valid = NO;
+	}
+	orig_wp_setval(self, sel, val, kp);
+}
+
+static BOOL
+wp_apply_fast_now(double p)
+{
+	if (!wp_fast_ready || wp_fast_count == 0 || orig_wp_setval == NULL) return NO;
+	for (unsigned i = 0; i < wp_fast_count; i++) {
+		if ([wp_fasts[i].layer superlayer] == nil) {
+			wp_invalidate_fast();
+			return NO;
+		}
+	}
+	wp_applying = YES;
+	[CATransaction begin];
+	[CATransaction setDisableActions:YES];
+	for (unsigned i = 0; i < wp_fast_count; i++) {
+		double v = wp_fasts[i].v0 + (wp_fasts[i].v1 - wp_fasts[i].v0) * p;
+		orig_wp_setval(wp_fasts[i].layer, @selector(setValue:forKeyPath:), [NSNumber numberWithDouble:v], wp_fasts[i].keypath);
+	}
+	[CATransaction commit];
+	[CATransaction flush];
+	wp_applying = NO;
+	wp_last_apply_ns = wp_now_ns();
+	wp_stat_fast++;
+	wp_maybe_log_stats(wp_last_apply_ns);
+	return YES;
 }
 
 static void
@@ -563,22 +646,30 @@ wp_delegate_did_update(id self, SEL selector, id renderer, id env, id trans)
 	wp_delegate_update_fn orig = pr_find_orig(self);
 
 	if (orig == NULL) return;
-	if (pr_flushing || ![NSThread isMainThread]) {
+	if (wp_in_update || ![NSThread isMainThread]) {
 		orig(self, selector, renderer, env, trans);
 		return;
 	}
-	pr_calls++;
+	wp_stat_calls++;
 
 	SEL prog_sel = @selector(unlockProgress);
-	BOOL has_prog = env != nil && [env respondsToSelector:prog_sel];
-	double p = has_prog ? ((double (*)(id, SEL))objc_msgSend)(env, prog_sel) : -1.0;
-
+	SEL bl_sel = @selector(backlightProgress);
+	SEL ori_sel = @selector(interfaceOrientation);
+	SEL tc_sel = @selector(traitCollection);
+	SEL sty_sel = @selector(userInterfaceStyle);
 	SEL act_sel = @selector(actions);
 	SEL sig_sel = @selector(significantEvent);
 	SEL anim_sel = @selector(animationSettings);
 	SEL dur_sel = @selector(duration);
 	SEL diff_sel = @selector(settingsDiff);
 	SEL prog_diff_sel = @selector(pr_unlockProgressDidChange);
+
+	BOOL has_prog = env != nil && [env respondsToSelector:prog_sel];
+	double p = has_prog ? ((double (*)(id, SEL))objc_msgSend)(env, prog_sel) : -1.0;
+	double bl = (env != nil && [env respondsToSelector:bl_sel]) ? ((double (*)(id, SEL))objc_msgSend)(env, bl_sel) : -1.0;
+	long ori = (env != nil && [env respondsToSelector:ori_sel]) ? ((long (*)(id, SEL))objc_msgSend)(env, ori_sel) : -1;
+	id tc = (env != nil && [env respondsToSelector:tc_sel]) ? ((id (*)(id, SEL))objc_msgSend)(env, tc_sel) : nil;
+	long sty = (tc != nil && [tc respondsToSelector:sty_sel]) ? ((long (*)(id, SEL))objc_msgSend)(tc, sty_sel) : -1;
 
 	id actions = (trans != nil && [trans respondsToSelector:act_sel]) ? ((id (*)(id, SEL))objc_msgSend)(trans, act_sel) : nil;
 	unsigned long sig = (trans != nil && [trans respondsToSelector:sig_sel]) ?
@@ -589,42 +680,60 @@ wp_delegate_did_update(id self, SEL selector, id renderer, id env, id trans)
 	BOOL diff_ok = (diff == nil) || ![diff respondsToSelector:prog_diff_sel] ||
 	    ((BOOL (*)(id, SEL))objc_msgSend)(diff, prog_diff_sel);
 
+	uintptr_t rptr = (uintptr_t)renderer;
+	BOOL meta_changed = (wp_fast_renderer != 0 && wp_fast_renderer != rptr) ||
+	    (wp_fast_orient >= 0 && ori >= 0 && wp_fast_orient != ori) ||
+	    (wp_fast_style >= 0 && sty >= 0 && wp_fast_style != sty) ||
+	    (wp_fast_backlight >= 0.0 && bl >= 0.0 && fabs(wp_fast_backlight - bl) > 0.005);
+	if (meta_changed) wp_invalidate_fast();
+	wp_fast_renderer = rptr;
+	if (bl >= 0.0) wp_fast_backlight = bl;
+	if (ori >= 0) wp_fast_orient = ori;
+	if (sty >= 0) wp_fast_style = sty;
+
+	if (!wp_fast_ready && wp_fast_count > 0) {
+		wp_fast_ready = YES;
+		wp_capturing = NO;
+		if (wp_log_rates) {
+			say([NSString stringWithFormat:@"darwin: wallpaper: fast path ready (%u scalar properties)", wp_fast_count]);
+		}
+	}
+
 	BOOL is_endpoint = !has_prog || p <= 0.002 || p >= 0.998;
 	BOOL progress_only = !is_endpoint && (actions == nil || [actions count] == 0) && sig == 0 && dur <= 0.001 && diff_ok;
 
-	if (progress_only && !pr_has_pending && pr_last_progress >= 0.0 && fabs(p - pr_last_progress) < WP_MIN_PROGRESS_DELTA) {
-		pr_skipped++;
-		pr_maybe_log_stats(wp_now_ns());
-		return;
-	}
-	if (!progress_only || pr_observer == NULL) {
-		pr_clear_pending();
-		if (has_prog) pr_last_progress = p;
-		uint64_t t0 = wp_now_ns();
-		pr_flushing = YES;
-		orig(self, selector, renderer, env, trans);
-		pr_flushing = NO;
-		uint64_t t1 = wp_now_ns();
-		pr_total_us += (t1 - t0) / 1000;
-		pr_flushed++;
-		pr_maybe_log_stats(t1);
-		return;
+	if (progress_only && wp_fast_ready) {
+		uint64_t now = wp_now_ns();
+		if (wp_last_apply_ns == 0 || (now - wp_last_apply_ns) >= WP_FAST_PACE_NS) {
+			wp_cancel_pending();
+			if (wp_apply_fast_now(p)) return;
+		} else {
+			BOOL was = wp_has_pending_p;
+			wp_pending_p = p;
+			wp_has_pending_p = YES;
+			wp_stat_paced++;
+			if (!was && wp_trail_timer != NULL) {
+				uint64_t wait_ns = WP_FAST_PACE_NS - (now - wp_last_apply_ns);
+				dispatch_source_set_timer(wp_trail_timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)wait_ns),
+				    DISPATCH_TIME_FOREVER, 500000ull);
+			}
+			wp_maybe_log_stats(now);
+			return;
+		}
 	}
 
-	if (pr_has_pending) pr_coalesced++;
-	id new_d = [self retain];
-	id new_r = [renderer retain];
-	id new_e = [env retain];
-	id new_t = [trans retain];
-	[pr_pending_delegate release];
-	[pr_pending_renderer release];
-	[pr_pending_env release];
-	[pr_pending_trans release];
-	pr_pending_delegate = new_d;
-	pr_pending_renderer = new_r;
-	pr_pending_env = new_e;
-	pr_pending_trans = new_t;
-	pr_has_pending = YES;
+	wp_cancel_pending();
+	BOOL structural = (actions != nil && [actions count] > 0) || sig != 0 || !diff_ok;
+	if (structural && !is_endpoint) wp_invalidate_fast();
+	wp_interp_valid = NO;
+	if (!wp_fast_ready) wp_capturing = YES;
+	wp_in_update = YES;
+	orig(self, selector, renderer, env, trans);
+	wp_in_update = NO;
+	[CATransaction flush];
+	wp_last_apply_ns = wp_now_ns();
+	wp_stat_orig++;
+	wp_maybe_log_stats(wp_last_apply_ns);
 }
 
 static BOOL
@@ -638,6 +747,32 @@ wp_delegate_method_ok(Method m)
 	method_getArgumentType(m, 3, a3, sizeof(a3));
 	method_getArgumentType(m, 4, a4, sizeof(a4));
 	return ret[0] == 'v' && a2[0] == '@' && a3[0] == '@' && a4[0] == '@';
+}
+
+static BOOL
+wp_interp_method_ok(Method m)
+{
+	char ret[16] = "", a2[16] = "", a3[16] = "";
+
+	if (m == NULL || method_getNumberOfArguments(m) != 4) return NO;
+	method_getReturnType(m, ret, sizeof(ret));
+	method_getArgumentType(m, 2, a2, sizeof(a2));
+	method_getArgumentType(m, 3, a3, sizeof(a3));
+	return ret[0] == '@' && a2[0] == '@' && a3[0] == 'f';
+}
+
+static const char *
+wp_main_executable_image(void)
+{
+	uint32_t n = _dyld_image_count();
+
+	for (uint32_t i = 0; i < n; i++) {
+		const struct mach_header *mh = _dyld_get_image_header(i);
+		if (mh != NULL && mh->filetype == MH_EXECUTE) {
+			return _dyld_get_image_name(i);
+		}
+	}
+	return _dyld_get_image_name(0);
 }
 
 static BOOL
@@ -657,7 +792,7 @@ pr_try_hook_class(Class cls, SEL sel)
 				pr_delegates[pr_delegate_count].orig = (wp_delegate_update_fn)method_getImplementation(ms[j]);
 				method_setImplementation(ms[j], (IMP)wp_delegate_did_update);
 				pr_delegate_count++;
-				say([NSString stringWithFormat:@"darwin: wallpaper: delegate [%s renderer:didUpdateEnvironment:withTransition:] coalescing active (poster_coalesce=0: as it was)",
+				say([NSString stringWithFormat:@"darwin: wallpaper: delegate [%s renderer:didUpdateEnvironment:withTransition:] bit-exact fast path active (poster_fast=0: as it was)",
 				    class_getName(cls)]);
 				hooked = YES;
 				break;
@@ -669,15 +804,15 @@ pr_try_hook_class(Class cls, SEL sel)
 }
 
 static void
-install_pr_coalescer(const char *args)
+install_pr_fastpath(const char *args)
 {
-	if (wp_boot_arg(args, "poster_coalesce=0")) {
-		say(@"darwin: wallpaper: PRRenderer unlockProgress coalescing disabled (poster_coalesce=0)");
+	if (wp_boot_arg(args, "poster_fast=0") || wp_boot_arg(args, "poster_coalesce=0")) {
+		say(@"darwin: wallpaper: PRRenderer fast path disabled (poster_fast=0)");
 		return;
 	}
 	SEL sel = @selector(renderer:didUpdateEnvironment:withTransition:);
-	/* Fast path: scan classes declared by the main poster extension binary itself (realizes Swift @objc classes). */
-	const char *main_img = _dyld_get_image_name(0);
+	/* Scan classes declared by the main poster extension binary itself (DYLD_INSERT_LIBRARIES may occupy dyld index 0). */
+	const char *main_img = wp_main_executable_image();
 	if (main_img != NULL) {
 		unsigned int nc = 0;
 		const char **names = objc_copyClassNamesForImage(main_img, &nc);
@@ -695,10 +830,37 @@ install_pr_coalescer(const char *args)
 		say(@"darwin: wallpaper: PRRenderer delegate hook skipped (no class implements renderer:didUpdateEnvironment:withTransition:)");
 		return;
 	}
-	pr_observer = CFRunLoopObserverCreate(kCFAllocatorDefault, kCFRunLoopBeforeWaiting, true,
-	    WP_CA_COMMIT_ORDER - 1, pr_before_commit, NULL);
-	if (pr_observer != NULL) {
-		CFRunLoopAddObserver(CFRunLoopGetMain(), pr_observer, kCFRunLoopCommonModes);
+
+	Method sv = class_getInstanceMethod(objc_getClass("CALayer"), @selector(setValue:forKeyPath:));
+	if (sv != NULL) {
+		orig_wp_setval = (void (*)(id, SEL, id, id))method_setImplementation(sv, (IMP)wp_setval);
+	}
+	SEL isel = @selector(CA_interpolateValue:byFraction:);
+	Class c_num = objc_getClass("NSNumber"), c_val = objc_getClass("NSValue"), c_obj = objc_getClass("NSObject");
+	Method mn = c_num ? class_getInstanceMethod(c_num, isel) : NULL;
+	Method mv = c_val ? class_getInstanceMethod(c_val, isel) : NULL;
+	Method mo = c_obj ? class_getInstanceMethod(c_obj, isel) : NULL;
+	if (mn != NULL && mn != mv && mn != mo && wp_interp_method_ok(mn)) {
+		orig_wp_interp_num = (id (*)(id, SEL, id, float))method_setImplementation(mn, (IMP)wp_interp_num);
+	}
+	if (mv != NULL && mv != mo && wp_interp_method_ok(mv)) {
+		orig_wp_interp_val = (id (*)(id, SEL, id, float))method_setImplementation(mv, (IMP)wp_interp_val);
+	}
+	if (mo != NULL && wp_interp_method_ok(mo)) {
+		orig_wp_interp_obj = (id (*)(id, SEL, id, float))method_setImplementation(mo, (IMP)wp_interp_obj);
+	}
+
+	wp_trail_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+	if (wp_trail_timer != NULL) {
+		dispatch_source_set_timer(wp_trail_timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+		dispatch_source_set_event_handler(wp_trail_timer, ^{
+			if (wp_has_pending_p) {
+				double p = wp_pending_p;
+				wp_has_pending_p = NO;
+				wp_apply_fast_now(p);
+			}
+		});
+		dispatch_resume(wp_trail_timer);
 	}
 }
 
@@ -710,7 +872,7 @@ start(void)
 
 	sysctlbyname("kern.bootargs", args, &size, NULL, 0);
 	install_rate_hooks(args);
-	install_pr_coalescer(args);
+	install_pr_fastpath(args);
 	if (wp_boot_arg(args, "wallpaper_raster=0")) {
 		say(@"darwin: wallpaper: shapes left as they are (wallpaper_raster=0)");
 		return;

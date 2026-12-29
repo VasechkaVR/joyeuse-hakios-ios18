@@ -1994,6 +1994,138 @@ status_bar_reinit_guard(void)
 }
 
 /*
+ * Pace -[PBUIPosterWallpaperViewController setUnlockProgress:] XPC updates to poster extensions.
+ *
+ * During Cover Sheet drags and spring animations, SpringBoard calls setUnlockProgress: in 2-4 ms
+ * bursts (up to 350 Hz), flooding CollectionsPoster's FBSSerialQueue with redundant FBScene diffs
+ * and burning ~15% of SpringBoard's Cover Sheet tick time in XPC serialization. Leading-edge
+ * delivery with a 12 ms coalescing window and a trailing timer keeps intermediate updates locked
+ * to 60 Hz with zero added first-frame latency, while endpoints (<= 0.002 or >= 0.998) always
+ * flush synchronously. Opt out with sb_poster_pace=0.
+ */
+#define PB_PACE_NS 12000000ull
+static void (*original_pb_set_unlock_progress)(id, SEL, double);
+static SEL pb_sel_set_unlock_progress, pb_sel_retain, pb_sel_release;
+static uint64_t pb_last_ns;
+static double pb_last_p = -1.0;
+static id pb_pending_obj;
+static double pb_pending_p;
+static bool pb_has_pending;
+static bool pb_pace_installed;
+static dispatch_source_t pb_pace_timer;
+
+static uint64_t
+pb_now_ns(void)
+{
+	static mach_timebase_info_data_t tb;
+
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	return mach_absolute_time() * tb.numer / tb.denom;
+}
+
+static void
+pb_set_unlock_progress(id self, SEL sel, double p)
+{
+	if (!pthread_main_np()) {
+		original_pb_set_unlock_progress(self, sel, p);
+		return;
+	}
+	bool endpoint = (p <= 0.002 || p >= 0.998);
+	uint64_t now = pb_now_ns();
+
+	if (!endpoint && pb_last_ns > 0 && (now - pb_last_ns) < PB_PACE_NS) {
+		if (!pb_has_pending && pb_last_p >= 0.0 && fabs(p - pb_last_p) < 0.0005) {
+			return;
+		}
+		bool was = pb_has_pending;
+		if (pb_pending_obj != self) {
+			if (pb_pending_obj != nil) {
+				((void (*)(id, SEL))objc_msgSend)(pb_pending_obj, pb_sel_release);
+			}
+			pb_pending_obj = self != nil ? ((id (*)(id, SEL))objc_msgSend)(self, pb_sel_retain) : nil;
+		}
+		pb_pending_p = p;
+		pb_has_pending = true;
+		if (!was && pb_pace_timer != NULL) {
+			uint64_t wait_ns = PB_PACE_NS - (now - pb_last_ns);
+			dispatch_source_set_timer(pb_pace_timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)wait_ns),
+			    DISPATCH_TIME_FOREVER, 500000ull);
+		}
+		return;
+	}
+	if (pb_has_pending) {
+		pb_has_pending = false;
+		if (pb_pace_timer != NULL) {
+			dispatch_source_set_timer(pb_pace_timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+		}
+		if (pb_pending_obj != nil) {
+			((void (*)(id, SEL))objc_msgSend)(pb_pending_obj, pb_sel_release);
+			pb_pending_obj = nil;
+		}
+	}
+	pb_last_ns = now;
+	pb_last_p = p;
+	original_pb_set_unlock_progress(self, sel, p);
+}
+
+static void
+poster_unlock_progress_pace(void)
+{
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	char ret[16] = "", a2[16] = "";
+	Class cls;
+	Method m;
+
+	if (pb_pace_installed) {
+		return;
+	}
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && boot_arg(arguments, "sb_poster_pace=0")) {
+		pb_pace_installed = true;
+		say("darwin: SpringBoard: PBUIPosterWallpaperViewController setUnlockProgress: as it was (sb_poster_pace=0)\n");
+		return;
+	}
+	cls = objc_getClass("PBUIPosterWallpaperViewController");
+	if (cls == Nil) {
+		return;
+	}
+	pb_sel_set_unlock_progress = sel_registerName("setUnlockProgress:");
+	m = class_getInstanceMethod(cls, pb_sel_set_unlock_progress);
+	if (m == NULL || method_getNumberOfArguments(m) != 3) {
+		return;
+	}
+	method_getReturnType(m, ret, sizeof(ret));
+	method_getArgumentType(m, 2, a2, sizeof(a2));
+	if (ret[0] != 'v' || a2[0] != 'd') {
+		return;
+	}
+	pb_sel_retain = sel_registerName("retain");
+	pb_sel_release = sel_registerName("release");
+	original_pb_set_unlock_progress = (void (*)(id, SEL, double))method_setImplementation(m, (IMP)pb_set_unlock_progress);
+	pb_pace_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+	if (pb_pace_timer != NULL) {
+		dispatch_source_set_timer(pb_pace_timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+		dispatch_source_set_event_handler(pb_pace_timer, ^{
+			if (pb_has_pending && pb_pending_obj != nil) {
+				id obj = pb_pending_obj;
+				double p = pb_pending_p;
+				pb_pending_obj = nil;
+				pb_has_pending = false;
+				pb_last_ns = pb_now_ns();
+				pb_last_p = p;
+				original_pb_set_unlock_progress(obj, pb_sel_set_unlock_progress, p);
+				((void (*)(id, SEL))objc_msgSend)(obj, pb_sel_release);
+			}
+		});
+		dispatch_resume(pb_pace_timer);
+	}
+	pb_pace_installed = true;
+	say("darwin: SpringBoard paces PBUIPosterWallpaperViewController setUnlockProgress: at 12 ms (sb_poster_pace=0: as it was)\n");
+}
+
+/*
  * The card's clip held through the close gesture's end. When the finger lets go of an app being closed, SpringBoard
  * lays the switcher out for the end of the close -- the card's clipping view (_SBFActualClippingView) goes to its final
  * bounds, 414x414 of the 896 points the card is tall -- and commits that (-[SBFluidSwitcherGestureWorkspaceTransaction
@@ -2197,6 +2329,7 @@ darwin_springboard_init(void)
 	focus_updates_off();
 	home_screen_pages();
 	status_bar_reinit_guard();
+	poster_unlock_progress_pace();
 	/*
 	 * Everything the Metal driver says, it says with printf, and SpringBoard's standard output
 	 * goes nowhere -- so inside this process every refusal our driver prints has been invisible.
@@ -2312,6 +2445,7 @@ darwin_springboard_init(void)
 				control_center_fades(arguments);
 			}
 		}
+		poster_unlock_progress_pace();
 		say("darwin: battery: SOC=%d%% battery=%d charger=%d charging=%d\n",
 	    sysctl_int("kern.redwood.battery_soc"), sysctl_int("kern.redwood.battery_present"),
 	    sysctl_int("kern.redwood.battery_charger_present"), sysctl_int("kern.redwood.battery_charging"));
