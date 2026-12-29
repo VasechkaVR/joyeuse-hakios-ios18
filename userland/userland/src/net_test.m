@@ -20,6 +20,7 @@
  *   wait SECONDS
  *   name                  the device's name (ComputerName), "iPhone" or boot-arg devname=, once configd has made
  *                         its configuration; also done beside "wifi"
+ *   namewatch             wait for Settings' rename fallback (com.darwin.name.request) when lockdownd does not answer
  *   wifi                  what the job com.darwin.wifi runs in every image: if the kernel was
  *                         started with wifi=1, wait for the radio's interface (en0) to appear,
  *                         and ask for it to be configured by DHCP ("dhcp en0") only if configd
@@ -73,8 +74,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
+#include <notify.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 /* not in the Darwin SDK's headers (net/bpf.h): two requests of the packet filter's */
@@ -96,6 +99,8 @@ extern CFPropertyListRef SCPreferencesGetValue(SCPreferencesRef prefs, CFStringR
 extern Boolean SCPreferencesLock(SCPreferencesRef prefs, Boolean wait);
 extern Boolean SCPreferencesUnlock(SCPreferencesRef prefs);
 extern Boolean SCPreferencesSetComputerName(SCPreferencesRef prefs, CFStringRef name, CFStringEncoding encoding);
+extern Boolean SCPreferencesSetHostName(SCPreferencesRef prefs, CFStringRef name);
+extern Boolean SCPreferencesSetLocalHostName(SCPreferencesRef prefs, CFStringRef name);
 extern Boolean SCPreferencesCommitChanges(SCPreferencesRef prefs);
 extern Boolean SCPreferencesApplyChanges(SCPreferencesRef prefs);
 extern CFDictionaryRef SCPreferencesPathGetValue(SCPreferencesRef prefs, CFStringRef path);
@@ -496,6 +501,147 @@ device_name(void)
 	}
 }
 
+#define NAME_REQUEST      "/private/var/mobile/Library/Caches/com.darwin.name-request"
+#define NAME_REQUEST_NOTE "com.darwin.name.request"
+#define NAME_DONE_NOTE    "com.darwin.name.done"
+
+static CFStringRef
+dns_label(CFStringRef name)
+{
+	CFIndex length = CFStringGetLength(name);
+
+	if (length < 1 || length > 63) {
+		return NULL;
+	}
+	CFMutableStringRef text = CFStringCreateMutableCopy(NULL, 0, name);
+	if (text == NULL) {
+		return NULL;
+	}
+	CFStringFindAndReplace(text, CFSTR(" "), CFSTR("-"), CFRangeMake(0, CFStringGetLength(text)), 0);
+	CFStringFindAndReplace(text, CFSTR("_"), CFSTR("-"), CFRangeMake(0, CFStringGetLength(text)), 0);
+	CFStringFindAndReplace(text, CFSTR("--"), CFSTR("-"), CFRangeMake(0, CFStringGetLength(text)), 0);
+	CFStringTrim(text, CFSTR("-"));
+	if (CFStringGetLength(text) < 1) {
+		CFRelease(text);
+		return NULL;
+	}
+	CFMutableStringRef latin = NULL;
+	CFStringTokenizerRef words = CFStringTokenizerCreate(NULL, text, CFRangeMake(0, CFStringGetLength(text)),
+	    kCFStringTokenizerUnitWordBoundary | kCFStringTokenizerAttributeLatinTranscription, NULL);
+	if (words != NULL) {
+		latin = CFStringCreateMutable(NULL, 0);
+		while (CFStringTokenizerAdvanceToNextToken(words) != kCFStringTokenizerTokenNone) {
+			CFTypeRef word = CFStringTokenizerCopyCurrentTokenAttribute(words, kCFStringTokenizerAttributeLatinTranscription);
+			if (word != NULL) {
+				CFStringAppend(latin, word);
+				CFRelease(word);
+			}
+		}
+		CFRelease(words);
+	} else {
+		latin = CFStringCreateMutableCopy(NULL, 0, text);
+	}
+	CFRelease(text);
+	if (latin == NULL) {
+		return NULL;
+	}
+	CFRange all = CFRangeMake(0, CFStringGetLength(latin));
+	CFStringTransform(latin, &all, CFSTR("Latin; NFD; [^-_a-zA-Z0-9] Remove"), false);
+	length = CFStringGetLength(latin);
+	CFStringRef label = CFStringCreateWithSubstring(NULL, latin, CFRangeMake(0, length < 255 ? length : 255));
+	CFRelease(latin);
+	if (label != NULL && (CFStringGetLength(label) < 1 || CFStringGetLength(label) > 63)) {
+		CFRelease(label);
+		label = NULL;
+	}
+	return label;
+}
+
+static void
+name_apply(void)
+{
+	char text[1024];
+	struct stat st;
+	ssize_t n;
+	int fd = open(NAME_REQUEST, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+
+	if (fd < 0) {
+		printf("net_test: namewatch: asked, but no request there (errno %d)\n", errno);
+		return;
+	}
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (st.st_uid != 501 && st.st_uid != 0) || st.st_size < 1 ||
+	    st.st_size > 1000) {
+		close(fd);
+		unlink(NAME_REQUEST);
+		printf("net_test: namewatch: request refused (not a small file of the mobile user)\n");
+		return;
+	}
+	n = read(fd, text, sizeof(text) - 1);
+	close(fd);
+	unlink(NAME_REQUEST);
+	CFStringRef raw = n > 0 ? CFStringCreateWithBytes(NULL, (const UInt8 *)text, n, kCFStringEncodingUTF8, false) : NULL;
+	if (raw == NULL) {
+		printf("net_test: namewatch: request refused (not UTF-8)\n");
+		return;
+	}
+	CFMutableStringRef name = CFStringCreateMutableCopy(NULL, 0, raw);
+	CFRelease(raw);
+	CFStringTrimWhitespace(name);
+	CFIndex length = CFStringGetLength(name);
+	if (length < 1 || length > 255) {
+		CFRelease(name);
+		printf("net_test: namewatch: request refused (%ld characters)\n", (long)length);
+		return;
+	}
+	CFStringRef label = dns_label(name);
+	if (label == NULL) {
+		label = CFRetain(CFSTR("iPhone"));
+	}
+	SCPreferencesRef prefs = SCPreferencesCreate(NULL, CFSTR("net_test namewatch"), NULL);
+	bool ok = false;
+	int error = 0;
+	if (prefs != NULL && SCPreferencesLock(prefs, TRUE)) {
+		ok = SCPreferencesSetComputerName(prefs, name, kCFStringEncodingUTF8) && SCPreferencesSetHostName(prefs, label) &&
+		    SCPreferencesSetLocalHostName(prefs, label) && SCPreferencesCommitChanges(prefs) && SCPreferencesApplyChanges(prefs);
+		error = ok ? 0 : SCError();
+		SCPreferencesUnlock(prefs);
+	} else {
+		error = SCError();
+	}
+	if (prefs != NULL) {
+		CFRelease(prefs);
+	}
+	CFIndex label_length = CFStringGetLength(label);
+	CFRelease(label);
+	CFRelease(name);
+	if (ok) {
+		printf("net_test: namewatch: the name (%ld characters) set: configd's ComputerName, HostName and LocalHostName "
+		    "(%ld characters)\n", (long)length, (long)label_length);
+		notify_post(NAME_DONE_NOTE);
+	} else {
+		printf("net_test: namewatch: the name could not be set (SCError %d)\n", error);
+	}
+}
+
+static void
+namewatch(void)
+{
+	int token;
+
+	if (unlink(NAME_REQUEST) == 0) {
+		printf("net_test: namewatch: a request from before this boot removed unread\n");
+	}
+	if (notify_register_dispatch(NAME_REQUEST_NOTE, &token, dispatch_get_main_queue(), ^(int t) {
+		(void)t;
+		name_apply();
+	}) != NOTIFY_STATUS_OK) {
+		printf("net_test: namewatch: cannot listen for %s\n", NAME_REQUEST_NOTE);
+		return;
+	}
+	printf("net_test: namewatch: waiting for Settings' renames (%s)\n", NAME_REQUEST_NOTE);
+	dispatch_main();
+}
+
 static void
 wifi(void)
 {
@@ -805,6 +951,8 @@ main(int argc, char **argv)
 				usleep((useconds_t)(atof(argv[++i]) * 1e6));
 			} else if (strcmp(step, "name") == 0) {
 				device_name();
+			} else if (strcmp(step, "namewatch") == 0) {
+				namewatch();
 			} else if (strcmp(step, "wifi") == 0) {
 				/* the job com.darwin.wifi is the one of ours every image with configd runs at its start: the
 				 * name goes with it, beside the wait for the radio and not before it */

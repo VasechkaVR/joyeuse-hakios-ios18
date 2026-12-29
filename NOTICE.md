@@ -62,6 +62,13 @@ gyroscope events of Apple's own gyroscope service, in radians per second on the 
 full, said by Darwin's power source in minutes from the charge and an averaged current (its 0701;
 `drivers/board/battery_core.h`, `drivers/board/battery.c`, `drivers/iokit/BoardBattery.cpp`).
 
+## From `melvincarroz/ios-hyper` and the Nubia RedMagic 10 Pro (`NX789J`) port
+
+Userland system-service fixes adapted from `melvincarroz/ios-hyper` (HackiOS/APSL-2.0) and the NX789J port (`chashaochang` / `jiuyan660`, Mozilla Public License 2.0, `LICENSES/other/MPL-2.0`):
+
+- APSL-2.0 (`melvincarroz/ios-hyper`): `components/airplay/inject_airplay.c`, `components/storage/space_idle.m`, `components/storage/storage_page.m` (idea from NX789J `RedwoodStorageFix`), `components/spotlight/inject_spotlight.m`, `components/wifi/inject_wifid.c`, `components/name/`, `components/screentime/inject_screentime.m`, and `namewatch` in `userland/userland/src/net_test.m`.
+- MPL-2.0 (`LICENSES/other/MPL-2.0`): `components/power/powerlog_core.h`, `components/power/inject_powerlog.m`, `components/power/battery_health_core.h`, and `components/power/battery_health.m`.
+
 ## Excluded from this repository
 
 Firmware and binaries of others are not repository content; `tools/check-publishable.sh` looks for them:

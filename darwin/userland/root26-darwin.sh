@@ -274,6 +274,16 @@ fi
 mkdir -p "$T/lib/DarwinAudio.driver"
 cp "$OBJ/DarwinAudio" "$T/lib/DarwinAudio.driver/DarwinAudio"
 cp "$RN/../components/audio/audio_plugin.plist" "$T/lib/DarwinAudio.driver/Info.plist"
+# AirPlay: bundle AirPlayHalogen.driver in the boot image as a fallback for system images without it
+# (components/airplay/inject_airplay.c is a no-op when /System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver exists).
+HALOGEN=$IOS/rootfs/System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver
+if [ -f "$OBJ/libdarwin-airplay.dylib" ] && [ -f "$HALOGEN/AirPlayHalogen" ] &&
+    [ -f "$IOS/rootfs/System/Library/LaunchDaemons/com.apple.airplayd.plist" ]; then
+	mkdir -p "$T/lib/AirPlayHalogen.driver"
+	cp "$HALOGEN/AirPlayHalogen" "$HALOGEN/Info.plist" "$T/lib/AirPlayHalogen.driver/"
+	echo "/darwin/lib/libdarwin-airplay.dylib airplayd" >> "$T/etc/inject.conf"
+	echo "  AirPlay: lib/AirPlayHalogen.driver + libdarwin-airplay.dylib"
+fi
 # Arcturus Engine plug-in (darwin/userland/arcturus.sh): installed as /darwin/lib/ArcturusEngine.bundle, with
 # DarwinMetal.bundle symlinked to it so flashed system images (/System/Library/Extensions/DarwinMetal.bundle)
 # resolve directly to ArcturusEngine.
@@ -345,17 +355,85 @@ done
 # Taken out of the job before that server existed: launchd kept the port, queued every request, and CoreAnimation
 # waited out libEDR's timeout (about 40 s) holding the lock its display thread needs. Out of the job with no server,
 # CoreAnimation asked libEDR for a client again each time it wanted the display's EDR state, 44 times a second.
-# Jobs that cost the phone more than they give it: ScreenTimeAgent (Screen Time) keeps a core busy all the
-# time on Darwin 27 here (ustacks=top: ~90 % of a core, touched or not) while the window server draws in
-# software. Without the job its Mach services are unknown and their clients fail at once.
-# PerfPowerServices is refused by the kernel (its busy loop does not work here). Do not leave its
-# Mach services advertised: PLClientLogger's synchronous permission request otherwise waits forever.
-# (airplayd stays: it died as it started for want of its audio plug-in, AirPlayHalogen.driver, which the system
-# image now has (select-system.py AUDIO); without the job audiomxd looked its service up in a loop, a core and a
-# half of audiomxd and launchd busy for nothing whenever anything looked for AirPlay routes.)
-for job in com.apple.ScreenTimeAgent com.apple.PerfPowerServices; do
-	rm -f "$J/$job.plist" && echo "  no job $job"
-done
+# ScreenTimeAgent & PerfPowerServices: enabled by default alongside libdarwin-screentime.dylib and
+# libdarwin-powerlog.dylib (opt out with ENABLE_SCREENTIME=0 / ENABLE_POWERLOG=0). PerfPowerServices
+# also requires boot-arg exec_deny= (empty) so XNU allows it to exec; without it, battery_health.m
+# falls back cleanly to a synthetic response in Settings > Battery.
+if [ "${ENABLE_SCREENTIME:-1}" != "1" ]; then
+	rm -f "$J/com.apple.ScreenTimeAgent.plist" && echo "  no job com.apple.ScreenTimeAgent"
+elif [ -f "$J/com.apple.ScreenTimeAgent.plist" ]; then
+	python3 - "$J/com.apple.ScreenTimeAgent.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], 'rb') as f:
+    job = plistlib.load(f)
+if isinstance(job.get('MachServices'), dict):
+    job['MachServices'] = {name: True for name in job['MachServices']}
+job.pop('LaunchEvents', None)
+job['ThrottleInterval'] = 20
+with open(sys.argv[1], 'wb') as f:
+    plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
+PY
+fi
+if [ "${ENABLE_POWERLOG:-1}" != "1" ]; then
+	rm -f "$J/com.apple.PerfPowerServices.plist" && echo "  no job com.apple.PerfPowerServices"
+elif [ -f "$J/com.apple.PerfPowerServices.plist" ]; then
+	python3 - "$J/com.apple.PerfPowerServices.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], 'rb') as f:
+    job = plistlib.load(f)
+if isinstance(job.get('MachServices'), dict):
+    job['MachServices'] = {name: True for name in job['MachServices']}
+job.pop('LaunchEvents', None)
+job.pop('_PanicOnCrash', None)
+job['ThrottleInterval'] = 20
+with open(sys.argv[1], 'wb') as f:
+    plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
+PY
+fi
+# lockdownd: kept alive at load together with libdarwin-name.dylib so it never overwrites the device name on boot.
+if [ -f "$J/com.apple.mobile.lockdown.plist" ] && [ -f "$OBJ/libdarwin-name.dylib" ]; then
+	python3 - "$J/com.apple.mobile.lockdown.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], 'rb') as f:
+    job = plistlib.load(f)
+job['RunAtLoad'] = True
+job['KeepAlive'] = True
+job.pop('LaunchEvents', None)
+job.pop('_PanicOnCrash', None)
+with open(sys.argv[1], 'wb') as f:
+    plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
+print('  job com.apple.mobile.lockdown: at load and kept alive, with libdarwin-name.dylib')
+PY
+fi
+# Also stage ScreenTimeAgent & PerfPowerServices plists into /darwin/LaunchDaemons/ so existing UFS system images
+# built before they were enabled can load them on boot without reflashing.
+if [ "${ENABLE_SCREENTIME:-1}" = "1" ] && [ -f "$S/rootfs/System/Library/LaunchDaemons/com.apple.ScreenTimeAgent.plist" ]; then
+	python3 - "$S/rootfs/System/Library/LaunchDaemons/com.apple.ScreenTimeAgent.plist" "$T/LaunchDaemons/com.apple.ScreenTimeAgent.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], 'rb') as f:
+    job = plistlib.load(f)
+if isinstance(job.get('MachServices'), dict):
+    job['MachServices'] = {name: True for name in job['MachServices']}
+job.pop('LaunchEvents', None)
+job['ThrottleInterval'] = 20
+with open(sys.argv[2], 'wb') as f:
+    plistlib.dump(job, f)
+PY
+fi
+if [ "${ENABLE_POWERLOG:-1}" = "1" ] && [ -f "$S/rootfs/System/Library/LaunchDaemons/com.apple.PerfPowerServices.plist" ]; then
+	python3 - "$S/rootfs/System/Library/LaunchDaemons/com.apple.PerfPowerServices.plist" "$T/LaunchDaemons/com.apple.PerfPowerServices.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], 'rb') as f:
+    job = plistlib.load(f)
+if isinstance(job.get('MachServices'), dict):
+    job['MachServices'] = {name: True for name in job['MachServices']}
+job.pop('LaunchEvents', None)
+job.pop('_PanicOnCrash', None)
+job['ThrottleInterval'] = 20
+with open(sys.argv[2], 'wb') as f:
+    plistlib.dump(job, f)
+PY
+fi
 # The last migration: the first generation's var/ says 20F66 (16.5), so iOS 26 took itself for just updated
 # and ran DataMigrator, a progress bar on the screen in place of the lock screen. It is this build's own.
 #
@@ -443,6 +521,8 @@ try:
 except (OSError, KeyError, ValueError, plistlib.InvalidFileException) as e:
     raise SystemExit(f'root26-darwin.sh: the system version is not in {sys.argv[2]}: {e}')
 flags = {'MobileTimerFlags': {'core_data': {'Enabled': major >= 27}}}
+if major >= 27:
+    flags['AirPlay'] = {'ugl': {'Enabled': False}}
 for domain, features in flags.items():
     with open(f'{sys.argv[1]}/{domain}.plist', 'wb') as f:
         plistlib.dump(features, f)
@@ -500,6 +580,23 @@ echo "/darwin/lib/libdarwin-locationd.dylib locationd" >> $T/etc/inject.conf
 # saves written in the order it is read, so it reads back at launch (darwin/userland/inject_weather.c; WeatherCore's
 # part in every one of them, Weather's own only in Weather)
 echo "/darwin/lib/libdarwin-weather.dylib Weather WeatherWidget WeatherIntents WeatherAppIntents WeatherDiagnosticExtension WeatherPoster Fitness" >> $T/etc/inject.conf
+# System-service QOL fixes (ported from melvincarroz/ios-hyper / NX789J, adapted for iPadOS 18 & iOS 26/27):
+# - spaceattributiond idle + Settings > General > iPhone Storage self-measurement (components/storage/)
+# - SpotlightKnowledge file-protection class C + PipelineCompletenessOverride (components/spotlight/)
+# - wifid Wallet passd unblocking + blank-network / AlreadyAssoc auto-join guard (components/wifi/)
+# - lockdownd name persistence + Settings non-blocking SetDeviceName timeout/fallback (components/name/)
+# - ScreenTimeAgent / UsageTrackingAgent IDS & ContextKit fixes (components/screentime/)
+# - PerfPowerServices / powerlogHelperd curated allowlist + CPU watchdog, Settings Battery Health (components/power/)
+[ -f "$OBJ/libdarwin-spaceidle.dylib" ] && echo "/darwin/lib/libdarwin-spaceidle.dylib spaceattributiond" >> "$T/etc/inject.conf"
+[ -f "$OBJ/libdarwin-storagepage.dylib" ] && echo "/darwin/lib/libdarwin-storagepage.dylib Preferences" >> "$T/etc/inject.conf"
+[ -f "$OBJ/libdarwin-spotlight.dylib" ] && echo "/darwin/lib/libdarwin-spotlight.dylib spotlightknowledged spotlightknowledged.updater spotlightknowledged.graph" >> "$T/etc/inject.conf"
+[ -f "$OBJ/libdarwin-wifid.dylib" ] && echo "/darwin/lib/libdarwin-wifid.dylib wifid" >> "$T/etc/inject.conf"
+[ -f "$OBJ/libdarwin-name.dylib" ] && echo "/darwin/lib/libdarwin-name.dylib lockdownd" >> "$T/etc/inject.conf"
+[ -f "$OBJ/libdarwin-name-settings.dylib" ] && echo "/darwin/lib/libdarwin-name-settings.dylib Preferences" >> "$T/etc/inject.conf"
+[ -f "$OBJ/libdarwin-screentime.dylib" ] && echo "/darwin/lib/libdarwin-screentime.dylib ScreenTimeAgent UsageTrackingAgent" >> "$T/etc/inject.conf"
+[ -f "$OBJ/libdarwin-powerlog.dylib" ] && echo "/darwin/lib/libdarwin-powerlog.dylib PerfPowerServices PerfPowerServicesExtended powerlogHelperd" >> "$T/etc/inject.conf"
+[ -f "$OBJ/libdarwin-battery-health.dylib" ] && echo "/darwin/lib/libdarwin-battery-health.dylib Preferences" >> "$T/etc/inject.conf"
+printf 'd\t755\t501\t501\t/private/var/darwin\n' >> "$T/etc/var.skel"
 # iOS 18 (18.7.8): not these. The island's library rewrites MobileGestalt's code where 26 and 27 have a function, and
 # SpringBoard ran into the middle of it (signal 4 at every start); locationd's links CoreGPS by a path 18 has not.
 if python3 -c 'import plistlib, sys; sys.exit(int(plistlib.load(open(sys.argv[1], "rb"))["ProductVersion"].split(".")[0]) >= 26)' \
@@ -666,6 +763,35 @@ fi
 #  xtra_fetch waits, at a minute's pace, for the modem's GNSS receiver, which is there with modem=1 alone.)
 # Optional Frida daemon autostart: activates only when frida-server is staged in /var/jb
 # or persisted under /private/var/frida/ (var_store=1); create /private/var/frida/disable to skip.
+cat > "$T/bin/load-daemons" <<'EOF'
+#!/darwin/bin/sh
+export PATH=/darwin/bin:/var/jb/usr/sbin:/var/jb/usr/bin:/var/jb/bin:/usr/sbin:/usr/bin:/sbin:/bin
+LCTL=
+for i in 1 2 3 4 5 6 7 8 9 10; do
+	for c in /var/jb/usr/bin/launchctl /var/jb/bin/launchctl /bin/launchctl; do
+		[ -x "$c" ] && LCTL=$c && break
+	done
+	[ -n "$LCTL" ] && break
+	sleep 1
+done
+[ -n "$LCTL" ] || exit 0
+BOOTARGS=$(sysctl -n kern.bootargs 2>/dev/null || true)
+for plist in /darwin/LaunchDaemons/*.plist; do
+	[ -f "$plist" ] || continue
+	label=${plist##*/}
+	label=${label%.plist}
+	if [ "$label" = "com.apple.PerfPowerServices" ]; then
+		case " $BOOTARGS " in
+		*" exec_deny= "*|*" exec_deny=") ;;
+		*) echo "load-daemons: skipping $label (pass exec_deny= to allow)"; continue ;;
+		esac
+	fi
+	if ! "$LCTL" list 2>/dev/null | grep -q "[[:space:]]${label}\$"; then
+		"$LCTL" load "$plist" 2>/dev/null && echo "load-daemons: loaded $label" || echo "load-daemons: failed $label"
+	fi
+done
+EOF
+chmod 755 "$T/bin/load-daemons"
 cat > "$T/bin/frida-start" <<'EOF'
 #!/var/jb/bin/sh
 export PATH=/var/jb/usr/bin:/var/jb/bin:/darwin/bin:/usr/bin:/bin:/usr/sbin:/sbin
@@ -679,7 +805,7 @@ fi
 exec /var/jb/usr/sbin/frida-server -l 0.0.0.0:27042
 EOF
 chmod 755 "$T/bin/frida-start"
-{ echo "/darwin/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; echo "/var/jb/bin/sh /darwin/bin/frida-start >> /var/frida.log &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/darwin/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+{ echo "/darwin/bin/var_store watch &"; echo "/darwin/bin/net_test namewatch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; echo "/darwin/bin/sh /darwin/bin/load-daemons >> /var/daemons.log &"; echo "/var/jb/bin/sh /darwin/bin/frida-start >> /var/frida.log &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/darwin/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # The image is what somebody would be handed to run this on a second phone, and two of the things put in it
 # are secrets: the Wi-Fi network's name and passphrase, and this machine's ssh keys. One small file each in
 # an image of megabytes: said here, and the image is then readable by its owner alone.

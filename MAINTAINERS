@@ -146,12 +146,19 @@ F:	darwin/
 F:	userland/
 F:	init/
 F:	lib/
+F:	components/airplay/
 F:	components/apple-id/
 F:	tools/sapd/
 F:	components/location/
+F:	components/name/
+F:	components/power/
+F:	components/screentime/
+F:	components/spotlight/
 F:	components/statusbar/
+F:	components/storage/
 F:	components/tweaks/
 F:	components/wallpaper/
+F:	components/wifi/
 F:	components/upstream.dts
 T:	workbench/qemu_post_test.sh (with a kernel: make qemu)
 T:	workbench/darwin_tools_test.py

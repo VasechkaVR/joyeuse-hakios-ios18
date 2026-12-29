@@ -126,6 +126,34 @@ ${DYN/xnu-clang/xnu-clang++} -std=c++17 -fvisibility=hidden -dynamiclib -install
 # (components/location/inject_locationd_gnss.c; linked two-level to CoreGPS for the one Swift function it replaces)
 $DYN -dynamiclib -install_name /darwin/lib/libdarwin-locationd.dylib -framework CoreFoundation -o "$O/libdarwin-locationd.dylib" \
 	"$RN/../components/location/inject_locationd_gnss.c" "$RN/../components/location/tbd/CoreGPS.tbd"
+# AirPlay: airplayd falls back to the boot image's AirPlayHalogen.driver when absent from the system image
+$DYN -dynamiclib -install_name /darwin/lib/libdarwin-airplay.dylib -framework CoreFoundation -o "$O/libdarwin-airplay.dylib" \
+	"$RN/../components/airplay/inject_airplay.c"
+# Settings > General > iPhone Storage + idle spaceattributiond (components/storage/{space_idle.m,storage_page.m})
+$DYN -fobjc-arc -dynamiclib -install_name /darwin/lib/libdarwin-spaceidle.dylib -framework Foundation -lobjc -o "$O/libdarwin-spaceidle.dylib" \
+	"$RN/../components/storage/space_idle.m"
+$DYN -fobjc-arc -dynamiclib -install_name /darwin/lib/libdarwin-storagepage.dylib -framework Foundation -lobjc -o "$O/libdarwin-storagepage.dylib" \
+	"$RN/../components/storage/storage_page.m"
+# Spotlight: file protection class C spoofing + PipelineCompletenessOverride (components/spotlight/inject_spotlight.m)
+$DYN -fobjc-arc -dynamiclib -install_name /darwin/lib/libdarwin-spotlight.dylib -framework Foundation -framework CoreFoundation -lobjc \
+	-o "$O/libdarwin-spotlight.dylib" "$RN/../components/spotlight/inject_spotlight.m"
+# Wi-Fi: unblock Wallet passd sync wait + blank-network / AlreadyAssoc auto-join guard (components/wifi/inject_wifid.c)
+$DYN -dynamiclib -install_name /darwin/lib/libdarwin-wifid.dylib -lobjc -o "$O/libdarwin-wifid.dylib" \
+	"$RN/../components/wifi/inject_wifid.c"
+# Device name persistence (lockdownd) and non-blocking rename fallback in Settings (components/name/)
+$DYN -dynamiclib -install_name /darwin/lib/libdarwin-name.dylib -framework CoreFoundation -framework SystemConfiguration \
+	-o "$O/libdarwin-name.dylib" "$RN/../components/name/inject_name.c"
+$DYN -dynamiclib -install_name /darwin/lib/libdarwin-name-settings.dylib -framework CoreFoundation \
+	-F"$SDK/System/Library/PrivateFrameworks" -framework Preferences -o "$O/libdarwin-name-settings.dylib" \
+	"$RN/../components/name/inject_name_settings.c"
+# Screen Time: UsageTrackingAgent IDS/ContextKit unblocking and optional DMFConnection storm guard (components/screentime/)
+$DYN -fobjc-arc -dynamiclib -install_name /darwin/lib/libdarwin-screentime.dylib -framework Foundation -lobjc \
+	-o "$O/libdarwin-screentime.dylib" "$RN/../components/screentime/inject_screentime.m"
+# Powerlog curated operator allowlist + CPU watchdog and Settings Battery Health / graph hooks (components/power/)
+$DYN -fobjc-arc -dynamiclib -install_name /darwin/lib/libdarwin-powerlog.dylib -framework Foundation -framework CoreFoundation -lobjc \
+	-o "$O/libdarwin-powerlog.dylib" "$RN/../components/power/inject_powerlog.m"
+$DYN -fobjc-arc -dynamiclib -install_name /darwin/lib/libdarwin-battery-health.dylib -framework Foundation -framework CoreFoundation -lobjc \
+	-o "$O/libdarwin-battery-health.dylib" "$RN/../components/power/battery_health.m"
 for f in "$O"/*.dylib "$O/DarwinAudio"; do
 	pac_strip "$f"
 	"$LDID" -S "$f"
