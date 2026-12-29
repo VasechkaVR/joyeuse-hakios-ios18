@@ -145,6 +145,8 @@ raise_domain(uint32_t domain, uint32_t cores)
  * a first look, 8.11 against 6.83, did not come again). So it is left where the boot loader put it.
  */
 #define L3_EPSS                 0x18590000
+/* SM7125 ("atoll"): osm_l3_base (0x18321000, size 0x1400) sits 0x2000 before osm_pwrcl_base (0x18323000) and uses the OSM layout. */
+#define L3_OSM_ATOLL            0x18321000
 #define L3_CHASE_BYTES          (2u << 20)
 #define L3_CHASE_STEPS          (1u << 20)
 
@@ -169,8 +171,10 @@ l3_chase_ns(vm_offset_t buffer)
 static void
 l3_raise(void)
 {
-	const struct cpufreq_hw_layout *l3 = &cpufreq_hw_layouts[DARWIN_CPUFREQ_EPSS];  /* (EPSS's, on either kind of chip) */
+	const struct darwin_board *board = darwin_board();
+	const struct cpufreq_hw_layout *l3;
 	uint32_t enabled = 0, probe = 0, top = 0, top_khz = 0, was, lines = L3_CHASE_BYTES / 64, seed = 12345;
+	uint32_t l3_phys, l3_size, dump_end, tbl_end;
 	vm_offset_t base, buffer = 0;
 	char line[600];
 	int used = 0;
@@ -180,11 +184,27 @@ l3_raise(void)
 	if (enabled == 0 && probe == 0) {
 		return;
 	}
-	if (darwin_board()->cpufreq.epss != L3_EPSS + 0x1000) {
-		tell("l3: not this SoC's layout (the cores' EPSS at %#x): left alone\n", darwin_board()->cpufreq.epss);
+	if (board->cpufreq.epss == L3_EPSS + 0x1000) {
+		l3_phys = L3_EPSS;
+		l3_size = 0x1000;
+		l3 = &cpufreq_hw_layouts[DARWIN_CPUFREQ_EPSS];
+		dump_end = 0x400;
+		tbl_end = 0x300;
+	} else if (board->cpufreq.block == DARWIN_CPUFREQ_OSM && board->cpufreq.epss == L3_OSM_ATOLL + 0x2000) {
+		l3_phys = L3_OSM_ATOLL;
+		l3_size = 0x1400;
+		l3 = &cpufreq_hw_layouts[DARWIN_CPUFREQ_OSM];
+		dump_end = l3->extent;
+		tbl_end = l3->table + CPUFREQ_HW_ROWS * l3->row_size;
+	} else {
+		tell("l3: not this SoC's layout (the cores' %s at %#x): left alone\n", layout->name, board->cpufreq.epss);
 		return;
 	}
-	base = ml_io_map(L3_EPSS, 0x1000);
+	base = ml_io_map(l3_phys, l3_size);
+	if (l3_phys == L3_OSM_ATOLL && (rd(base + l3->enable) & 1) == 0) {
+		tell("l3: OSM block at %#x is not enabled (%#x): left alone\n", l3_phys, rd(base + l3->enable));
+		return;
+	}
 	for (uint32_t row = 0; row < CPUFREQ_HW_ROWS; row++) {
 		uint32_t khz = cpufreq_hw_khz(*(volatile uint32_t *)(base + cpufreq_hw_row(l3, row)));
 
@@ -197,19 +217,24 @@ l3_raise(void)
 	}
 	if (probe) {
 		tell("l3: frequency table (row:MHz)%s\n", line);
-		used = 0;
-		for (uint32_t off = 0; off < 0x400 && used < (int)sizeof(line) - 24; off += 4) {
-			uint32_t w;
+		if (l3_phys == L3_OSM_ATOLL) {
+			/* OSM apertures have XPU/unmapped holes between known registers: never sweep arbitrary offsets. */
+			tell("l3: OSM %#x: enable=%#x perf_state=%u\n", l3_phys, rd(base + l3->enable), rd(base + l3->perf_state));
+		} else {
+			used = 0;
+			for (uint32_t off = 0; off < dump_end && used < (int)sizeof(line) - 24; off += 4) {
+				uint32_t w;
 
-			if (off >= 0x100 && off < 0x300) {
-				continue;
+				if (off >= l3->table && off < tbl_end) {
+					continue;
+				}
+				w = *(volatile uint32_t *)(base + off);
+				if (w != 0) {
+					used += snprintf(line + used, sizeof(line) - (size_t)used, " %x=%x", off, w);
+				}
 			}
-			w = *(volatile uint32_t *)(base + off);
-			if (w != 0) {
-				used += snprintf(line + used, sizeof(line) - (size_t)used, " %x=%x", off, w);
-			}
+			tell("l3: words not 0:%s\n", line);
 		}
-		tell("l3: words not 0:%s\n", line);
 		if (kmem_alloc(kernel_map, &buffer, L3_CHASE_BYTES, KMA_KOBJECT | KMA_DATA, VM_KERN_MEMORY_DIAG) == KERN_SUCCESS) {
 			/* a random cycle through every 64-byte line: each load waits for the one before */
 			static uint32_t perm[L3_CHASE_BYTES / 64];
@@ -232,7 +257,7 @@ l3_raise(void)
 	if (enabled != 0) {
 		*(volatile uint32_t *)(base + l3->perf_state) = top;
 		delay_for_interval(20, NSEC_PER_MSEC);
-		tell("l3: row %u -> %u of its frequency table, %u MHz\n", was, top, top_khz / 1000);
+		tell("l3: %s at %#x: row %u -> %u of its frequency table, %u MHz\n", l3->name, l3_phys, was, top, top_khz / 1000);
 	}
 	if (buffer != 0) {
 		if (enabled != 0) {
@@ -273,12 +298,19 @@ l3_raise(void)
 static const struct llcc_slice {
 	uint8_t id, priority, fixed, retain, activate;
 	uint16_t kb;
-} llcc_slices[] = {
+} llcc_slices_sc7280[] = {
 	{ 1, 1, 0, 1, 1, 768 },         /* CPUSS: the processors */
 	{ 11, 1, 1, 1, 0, 256 },        /* GPUHTW: the GPU's SMMU table walks */
 	{ 12, 1, 0, 1, 0, 512 },        /* GPU */
 	{ 13, 1, 1, 0, 1, 256 },        /* MMUHWT: the system SMMU's table walks */
+}, llcc_slices_sc7180[] = {
+	/* SM7125 ("atoll") / SC7180 (LLCC v1.1, 1 bank, 4 ways = 0xf; Linux drivers/soc/qcom/llcc-qcom.c sc7180_data) */
+	{ 1, 1, 0, 1, 1, 256 },         /* CPUSS: the processors */
+	{ 11, 1, 0, 1, 0, 128 },        /* GPUHTW: the GPU's SMMU table walks */
+	{ 12, 1, 0, 1, 0, 128 },        /* GPU */
 };
+static const struct llcc_slice *llcc_active_table;
+static unsigned llcc_active_count;
 static vm_offset_t llcc_bcast;
 static bool llcc_activated;
 
@@ -343,11 +375,20 @@ llcc_setup(void)
 	if (mode == 0) {
 		return;
 	}
-	/* (an SM8250's OSM is where an SM7325's EPSS is, and its slices are not these) */
-	if (darwin_board()->cpufreq.epss != L3_EPSS + 0x1000 || darwin_board()->cpufreq.block != DARWIN_CPUFREQ_EPSS) {
+	/* (an SM8250's OSM is where an SM7325's EPSS is, and its slices are not these; SC7180/SM7125 uses its own table) */
+	bool is_epss_llcc = darwin_board()->cpufreq.epss == L3_EPSS + 0x1000 && darwin_board()->cpufreq.block == DARWIN_CPUFREQ_EPSS;
+	bool is_atoll_llcc = darwin_board()->cpufreq.epss == L3_OSM_ATOLL + 0x2000 &&
+	    darwin_board()->cpufreq.block == DARWIN_CPUFREQ_OSM;
+	if (!is_epss_llcc && !is_atoll_llcc) {
 		tell("llcc: not this SoC (the cores' %s at %#x): left alone\n", layout->name, darwin_board()->cpufreq.epss);
 		return;
 	}
+	const struct llcc_slice *slices = is_atoll_llcc ? llcc_slices_sc7180 : llcc_slices_sc7280;
+	unsigned nslices = is_atoll_llcc ? (unsigned)(sizeof(llcc_slices_sc7180) / sizeof(llcc_slices_sc7180[0])) :
+	    (unsigned)(sizeof(llcc_slices_sc7280) / sizeof(llcc_slices_sc7280[0]));
+	uint32_t bonus_ways = is_atoll_llcc ? 0xfu : 0x3fu;
+	llcc_active_table = slices;
+	llcc_active_count = nslices;
 	llcc_bcast = ml_io_map(LLCC_BCAST, LLCC_SIZE);
 	bank0 = ml_io_map(LLCC_BANK0, LLCC_SIZE);
 	version = *(volatile uint32_t *)(llcc_bcast + LLCC_HW_INFO);
@@ -382,12 +423,12 @@ llcc_setup(void)
 	if (buffer != 0) {
 		llcc_chase_all(buffer, perm, "before");
 	}
-	for (unsigned i = 0; i < sizeof(llcc_slices) / sizeof(llcc_slices[0]); i++) {
-		const struct llcc_slice *s = &llcc_slices[i];
+	for (unsigned i = 0; i < nslices; i++) {
+		const struct llcc_slice *s = &slices[i];
 		uint32_t lines = s->kb * 1024u / banks / 64, bit = 1u << s->id;
 
 		*(volatile uint32_t *)(llcc_bcast + LLCC_ATTR1(s->id)) = (uint32_t)s->fixed << 3 | (uint32_t)s->priority << 4 | lines << 16;
-		*(volatile uint32_t *)(llcc_bcast + LLCC_ATTR0(s->id)) = 0x3fu << 16;
+		*(volatile uint32_t *)(llcc_bcast + LLCC_ATTR0(s->id)) = bonus_ways << 16;
 		*(volatile uint32_t *)(llcc_bcast + LLCC_DIS_CAP_ALLOC) &= ~bit;
 		*(volatile uint32_t *)(llcc_bcast + LLCC_PCB_ACT) = (*(volatile uint32_t *)(llcc_bcast + LLCC_PCB_ACT) & ~bit) |
 		    (s->retain ? bit : 0);
@@ -420,9 +461,9 @@ llcc_quiesce(void)
 		return;
 	}
 	llcc_activated = false;
-	for (unsigned i = 0; i < sizeof(llcc_slices) / sizeof(llcc_slices[0]); i++) {
-		if (llcc_slices[i].activate) {
-			(void)llcc_act(llcc_slices[i].id, false);
+	for (unsigned i = 0; i < llcc_active_count; i++) {
+		if (llcc_active_table[i].activate) {
+			(void)llcc_act(llcc_active_table[i].id, false);
 		}
 	}
 	tell("llcc: the slices activated at boot deactivated for the loader\n");
@@ -445,6 +486,8 @@ llcc_quiesce(void)
 #define PARK_BUSY               85              /* % busy of the least busy big core: every big core is taken */
 #define PARK_CALM               60              /* % busy of the least busy big core under which the small ones go again */
 #define PARK_CALM_TIMES         8               /* ... that many looks in a row (64 ms) */
+static bool sched_big_wanted = true;
+extern uint64_t sched_big_core_mask;
 extern void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
 extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);    /* osfmk/arm64/machine_routines.c (patches/0002) */
 
@@ -751,6 +794,11 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 	}
 	const bool parking = park_wanted && big != all && big != 0;
 
+	if (sched_big_wanted && big != all && big != 0) {
+		sched_big_core_mask = big;
+		tell("cpufreq: big cores %#x preferred for interactive threads, small cores %#x for background (sched_big=0: not)\n",
+		    big, all & ~big);
+	}
 	if (!parking && !gov_on) {
 		return;
 	}
@@ -838,12 +886,15 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 static void
 park_start(void)
 {
-	uint32_t on = 1;
+	uint32_t on = 1, big_on = 1;
 	thread_t thread;
 
 	PE_parse_boot_argn("park_small", &on, sizeof(on));
+	/* sched_big=0: disable Clutch heterogeneous big-core preference for interactive threads on big.LITTLE SoCs. */
+	PE_parse_boot_argn("sched_big", &big_on, sizeof(big_on));
 	park_wanted = on != 0;
-	if ((park_wanted || gov_on) && kernel_thread_start(park_thread, NULL, &thread) == KERN_SUCCESS) {
+	sched_big_wanted = big_on != 0;
+	if ((park_wanted || sched_big_wanted || gov_on) && kernel_thread_start(park_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
 }
