@@ -226,6 +226,9 @@ flash_root(const char *dev)
 		if (ok) {
 			chdir("/");
 			check(bind_dir("/private/preboot/darwin", "/darwin"), "this image back on /darwin");
+			if (stat("/darwin/xpc/launchd.plist", &fw_st) == 0) {
+				check(bind_dir("/darwin/xpc", "/System/Library/xpc"), "launchd job cache from /darwin/xpc");
+			}
 		}
 		return;
 	}

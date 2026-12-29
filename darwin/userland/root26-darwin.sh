@@ -334,7 +334,9 @@ rm -f "$ENT"
 # duetexpertd as well: iOS 18 takes the list of 16.5, which leaves it out, and it is who tells PosterBoard what the wallpaper
 # gallery has in it (com.apple.proactive.FaceSuggestions.xpc). Without it "Add New Wallpaper" is an empty sheet ("no gallery
 # received? Erroring out...", 18.7.8 on a miatoll).
-(cd "$US" && ALLOW="audio bluetooth locationd duetexpertd ${ALLOW:-}" ./mkjobs.py --rest "$S/rootfs" "$J" $JOBS)
+# com.apple.dmd as well: iOS 18's appprotectiond, linkd, BackgroundShortcutRunner and chronod query DeviceManagement on every
+# policy/App Intents check, and without com.apple.dmd (denied in 16.5's list, allowed in 26+) they spin >150% CPU continuously.
+(cd "$US" && ALLOW="audio bluetooth locationd duetexpertd com.apple.dmd ${ALLOW:-}" ./mkjobs.py --rest "$S/rootfs" "$J" $JOBS)
 for job in "$J"/*audiomxd* "$J"/*bluetoothd*; do
 	if [ -e "$job" ]; then echo "  job $(basename "$job")"; fi
 done

@@ -412,29 +412,33 @@ battery_power_source(void)
 static float
 battery_level(id self, SEL sel)
 {
-	int soc = sysctl_int("kern.redwood.battery_soc");
+	if (!battery_power_source()) {
+		int soc = sysctl_int("kern.redwood.battery_soc");
 
-	if (soc < 0 || soc > 100 || battery_power_source()) {
-		return original_battery_level ? original_battery_level(self, sel) : -1.0f;
+		if (soc >= 0 && soc <= 100) {
+			return (float)soc / 100.0f;
+		}
 	}
-	return (float)soc / 100.0f;
+	return original_battery_level ? original_battery_level(self, sel) : -1.0f;
 }
 
 /* UIDevice.batteryState: 0=unknown 1=unplugged 2=charging 3=full */
 static long
 battery_state(id self, SEL sel)
 {
-	int charging = sysctl_int("kern.redwood.battery_charging");
-	int present = sysctl_int("kern.redwood.battery_present");
-	int plugged = sysctl_int("kern.redwood.battery_charger_present");
-	int soc = sysctl_int("kern.redwood.battery_soc");
+	if (!battery_power_source()) {
+		int charging = sysctl_int("kern.redwood.battery_charging");
+		int present = sysctl_int("kern.redwood.battery_present");
+		int plugged = sysctl_int("kern.redwood.battery_charger_present");
+		int soc = sysctl_int("kern.redwood.battery_soc");
 
-	if (charging == -1 || present == -1 || plugged == -1 || soc < 0 || soc > 100 || battery_power_source()) {
-		return original_battery_state ? original_battery_state(self, sel) : 0;
+		if (charging != -1 && present != -1 && plugged != -1 && soc >= 0 && soc <= 100) {
+			if (!present) return 0;
+			if (plugged && soc >= 100) return 3;
+			return charging ? 2 : 1;
+		}
 	}
-	if (!present) return 0;
-	if (plugged && soc >= 100) return 3;
-	return charging ? 2 : 1;
+	return original_battery_state ? original_battery_state(self, sel) : 0;
 }
 
 /*
@@ -445,28 +449,35 @@ battery_state(id self, SEL sel)
 static BOOL
 battery_view_shows_percentage(id self, SEL sel)
 {
-	int soc = sysctl_int("kern.redwood.battery_soc");
+	if (!battery_power_source()) {
+		int soc = sysctl_int("kern.redwood.battery_soc");
 
-	if (soc >= 0 && soc <= 100 && !battery_power_source()) return YES;
+		if (soc >= 0 && soc <= 100) return YES;
+	}
 	return original_battery_view_shows_percentage ? original_battery_view_shows_percentage(self, sel) : NO;
 }
 
 static void
 battery_view_set_shows_percentage(id self, SEL sel, BOOL shows)
 {
-	int soc = sysctl_int("kern.redwood.battery_soc");
+	if (!battery_power_source()) {
+		int soc = sysctl_int("kern.redwood.battery_soc");
 
-	original_battery_view_set_shows_percentage(self, sel, (soc >= 0 && soc <= 100 && !battery_power_source()) ? YES : shows);
+		if (soc >= 0 && soc <= 100) shows = YES;
+	}
+	original_battery_view_set_shows_percentage(self, sel, shows);
 }
 
 static BOOL
 battery_view_should_show_bolt(id self, SEL sel)
 {
-	int charging = sysctl_int("kern.redwood.battery_charging");
-	int present = sysctl_int("kern.redwood.battery_present");
-	int plugged = sysctl_int("kern.redwood.battery_charger_present");
+	if (!battery_power_source()) {
+		int charging = sysctl_int("kern.redwood.battery_charging");
+		int present = sysctl_int("kern.redwood.battery_present");
+		int plugged = sysctl_int("kern.redwood.battery_charger_present");
 
-	if (charging != -1 && present != -1 && plugged != -1 && !battery_power_source()) return charging && present && plugged;
+		if (charging != -1 && present != -1 && plugged != -1) return charging && present && plugged;
+	}
 	return original_battery_view_should_show_bolt ? original_battery_view_should_show_bolt(self, sel) : NO;
 }
 
@@ -480,27 +491,34 @@ battery_view_should_show_bolt(id self, SEL sel)
 static double
 battery_view_charge_percent(id self, SEL sel)
 {
-	int soc = sysctl_int("kern.redwood.battery_soc");
+	if (!battery_power_source()) {
+		int soc = sysctl_int("kern.redwood.battery_soc");
 
-	if (soc >= 0 && soc <= 100 && !battery_power_source()) return (double)soc / 100.0;
+		if (soc >= 0 && soc <= 100) return (double)soc / 100.0;
+	}
 	return original_battery_view_charge_percent ? original_battery_view_charge_percent(self, sel) : 0.0;
 }
 
 static void
 battery_view_set_charge_percent(id self, SEL sel, double p)
 {
-	int soc = sysctl_int("kern.redwood.battery_soc");
+	if (!battery_power_source()) {
+		int soc = sysctl_int("kern.redwood.battery_soc");
 
-	original_battery_view_set_charge_percent(self, sel, (soc >= 0 && soc <= 100 && !battery_power_source()) ? (double)soc / 100.0 : p);
+		if (soc >= 0 && soc <= 100) p = (double)soc / 100.0;
+	}
+	original_battery_view_set_charge_percent(self, sel, p);
 }
 
 /* The big charging ring on the lock screen (CoverSheet) reads its fill level the same way. */
 static double
 ring_charging_level(id self, SEL sel)
 {
-	int soc = sysctl_int("kern.redwood.battery_soc");
+	if (!battery_power_source()) {
+		int soc = sysctl_int("kern.redwood.battery_soc");
 
-	if (soc >= 0 && soc <= 100 && !battery_power_source()) return (double)soc / 100.0;
+		if (soc >= 0 && soc <= 100) return (double)soc / 100.0;
+	}
 	return original_ring_charging_level ? original_ring_charging_level(self, sel) : 0.0;
 }
 
@@ -1331,13 +1349,26 @@ caller(const void *address, char *buffer, size_t size)
 	return buffer;
 }
 
+static bool
+is_in_process_animation_manager(id target)
+{
+	const char *name;
+
+	if (target == NULL) {
+		return false;
+	}
+	name = object_getClassName(target);
+	/* iOS 16 uses UIViewInProcessAnimationManager; iOS/iPadOS 18+ uses Swift UIKit.InProcessAnimationManager. */
+	return name != NULL && (strcmp(name, DL_FULL_FOR) == 0 || strstr(name, "InProcessAnimationManager") != NULL);
+}
+
 static id
 display_link_with(id self, SEL selector, id target, SEL action)
 {
 	id link = original_display_link_with(self, selector, target, action);
 	char who[256];
 
-	if (link != NULL && target != NULL && strcmp(object_getClassName(target), DL_FULL_FOR) == 0) {
+	if (link != NULL && is_in_process_animation_manager(target)) {
 		objc_setAssociatedObject(link, &dl_full, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
 	}
 	if (dl_say && dl_said++ < DL_SAY_MAX) {
@@ -1355,14 +1386,54 @@ display_link_with(id self, SEL selector, id target, SEL action)
  * UIKit's C2LowRefreshRateEnabled -- on a panel that refreshes at 120 whatever is drawn, and the phone it passes for
  * has a 60 Hz panel and no lower rates at all. So a display link AnimationKit sets a rate on is marked as UIKit's in-process
  * one is, and runs at the panel's rate (dl_max=1, the default).
+ *
+ * Caller PCs are cached so dladdr() is not walked across the dyld shared cache on every setPreferredFrameRateRange: call.
  */
 static void
 mark_animationkit_link(id link, const void *caller_address)
 {
+	static struct {
+		const void *pc;
+		int is_ak;
+	} seen[32];
+	static unsigned seen_count;
+	static pthread_mutex_t seen_lock = PTHREAD_MUTEX_INITIALIZER;
+	unsigned n;
 	Dl_info info;
+	int is_ak;
 
-	if (dl_max && link != NULL && !full_rate(link) && dladdr(caller_address, &info) != 0 && info.dli_fname != NULL &&
-	    strstr(info.dli_fname, "/AnimationKit.framework/") != NULL) {
+	if (!dl_max || link == NULL || full_rate(link)) {
+		return;
+	}
+	n = __atomic_load_n(&seen_count, __ATOMIC_ACQUIRE);
+	for (unsigned i = 0; i < n; i++) {
+		if (seen[i].pc == caller_address) {
+			if (seen[i].is_ak) {
+				objc_setAssociatedObject(link, &dl_full, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
+			}
+			return;
+		}
+	}
+	is_ak = dladdr(caller_address, &info) != 0 && info.dli_fname != NULL &&
+	    strstr(info.dli_fname, "/AnimationKit.framework/") != NULL;
+	pthread_mutex_lock(&seen_lock);
+	n = seen_count;
+	for (unsigned i = 0; i < n; i++) {
+		if (seen[i].pc == caller_address) {
+			pthread_mutex_unlock(&seen_lock);
+			if (seen[i].is_ak) {
+				objc_setAssociatedObject(link, &dl_full, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
+			}
+			return;
+		}
+	}
+	if (n < 32) {
+		seen[n].pc = caller_address;
+		seen[n].is_ak = is_ak;
+		__atomic_store_n(&seen_count, n + 1, __ATOMIC_RELEASE);
+	}
+	pthread_mutex_unlock(&seen_lock);
+	if (is_ak) {
 		objc_setAssociatedObject(link, &dl_full, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
 	}
 }
@@ -1742,43 +1813,184 @@ home_screen_pages(void)
 		say("darwin: the home screen's pages: as they were (sb_pages=0)\n");
 		return;
 	}
-	if (cells == NULL || idle == NULL || update == NULL || list_visibility == NULL || icon_visibility == NULL || index_set == NULL ||
-	    root_folder_view == NULL || !class_respondsToSelector(list, icon_location)) {
-		say("darwin: the home screen's pages: as they were (methods not found)\n");
+	if (cells != NULL && idle != NULL && update != NULL && list_visibility != NULL && icon_visibility != NULL &&
+	    index_set != NULL && root_folder_view != NULL && class_respondsToSelector(list, icon_location)) {
+		every_cell = ((id (*)(Class, SEL, index_range))objc_msgSend)(index_set, sel_registerName("indexSetWithIndexesInRange:"),
+		    (index_range){ 0, 64 });
+		CFRetain((CFTypeRef)every_cell);
+		original_set_cell_visibility = (void (*)(id, SEL, long, id, id))method_setImplementation(cells, (IMP)set_cell_visibility);
+		original_idle_until = (void (*)(id, SEL, uint64_t))method_setImplementation(idle, (IMP)idle_until);
+		original_update_visible_cells = (void (*)(id, SEL, BOOL, long, id))method_setImplementation(update, (IMP)update_visible_cells);
+		original_set_list_visibility = (void (*)(id, SEL, long))method_setImplementation(list_visibility, (IMP)set_list_visibility);
+		original_set_icon_visibility = (void (*)(id, SEL, long))method_setImplementation(icon_visibility, (IMP)set_icon_visibility);
+		{
+			Method m = class_getInstanceMethod(objc_getClass("SBHLibraryViewController"), sel_registerName("setShouldPrewarmContent:"));
+
+			if (m != NULL) {
+				original_library_prewarm = (void (*)(id, SEL, BOOL))method_setImplementation(m, (IMP)library_prewarm);
+			}
+		}
+		content_visibility = sel_registerName("contentVisibility");
+		{
+			Method m = class_getInstanceMethod(list, sel_registerName("updateIconViewVisibility"));
+
+			if (m != NULL && class_respondsToSelector(list, content_visibility)) {
+				original_update_icon_view_visibility = (void (*)(id, SEL))method_setImplementation(m, (IMP)update_icon_view_visibility);
+			}
+		}
+		custom_controller = sel_registerName("customIconImageViewController");
+		{
+			Method effective = class_getInstanceMethod(icon_view_class, sel_registerName("effectiveContentVisibility"));
+
+			if (effective != NULL && class_respondsToSelector(icon_view_class, custom_controller)) {
+				original_effective_visibility = (long (*)(id, SEL))method_setImplementation(effective, (IMP)effective_visibility);
+			}
+		}
+		say("darwin: the home screen keeps its pages' icons and their visibility through swipes (sb_pages=0: as it was)\n");
 		return;
 	}
-	every_cell = ((id (*)(Class, SEL, index_range))objc_msgSend)(index_set, sel_registerName("indexSetWithIndexesInRange:"),
-	    (index_range){ 0, 64 });
-	CFRetain((CFTypeRef)every_cell);
-	original_set_cell_visibility = (void (*)(id, SEL, long, id, id))method_setImplementation(cells, (IMP)set_cell_visibility);
-	original_idle_until = (void (*)(id, SEL, uint64_t))method_setImplementation(idle, (IMP)idle_until);
-	original_update_visible_cells = (void (*)(id, SEL, BOOL, long, id))method_setImplementation(update, (IMP)update_visible_cells);
-	original_set_list_visibility = (void (*)(id, SEL, long))method_setImplementation(list_visibility, (IMP)set_list_visibility);
-	original_set_icon_visibility = (void (*)(id, SEL, long))method_setImplementation(icon_visibility, (IMP)set_icon_visibility);
+	/* iOS/iPadOS 18: no setCellVisibility:, but idle prefetch and icon transitioning-visibility hooks exist. */
 	{
-		Method m = class_getInstanceMethod(objc_getClass("SBHLibraryViewController"), sel_registerName("setShouldPrewarmContent:"));
+		unsigned hooked = 0;
 
-		if (m != NULL) {
-			original_library_prewarm = (void (*)(id, SEL, BOOL))method_setImplementation(m, (IMP)library_prewarm);
+		if (idle != NULL && root_folder_view != NULL) {
+			original_idle_until = (void (*)(id, SEL, uint64_t))method_setImplementation(idle, (IMP)idle_until);
+			hooked++;
+		}
+		if (icon_visibility != NULL && icon_view_class != NULL) {
+			original_set_icon_visibility = (void (*)(id, SEL, long))method_setImplementation(icon_visibility, (IMP)set_icon_visibility);
+			hooked++;
+		}
+		custom_controller = sel_registerName("customIconImageViewController");
+		if (icon_view_class != NULL && class_respondsToSelector(icon_view_class, custom_controller)) {
+			Method effective = class_getInstanceMethod(icon_view_class, sel_registerName("effectiveContentVisibility"));
+
+			if (effective != NULL) {
+				original_effective_visibility = (long (*)(id, SEL))method_setImplementation(effective, (IMP)effective_visibility);
+				hooked++;
+			}
+		}
+		if (hooked > 0) {
+			say("darwin: the home screen keeps its icon visibility through transitions (%u hooks; sb_pages=0: as it was)\n", hooked);
+		} else {
+			say("darwin: the home screen's pages: as they were (methods not found)\n");
 		}
 	}
-	content_visibility = sel_registerName("contentVisibility");
-	{
-		Method m = class_getInstanceMethod(list, sel_registerName("updateIconViewVisibility"));
+}
 
-		if (m != NULL && class_respondsToSelector(list, content_visibility)) {
-			original_update_icon_view_visibility = (void (*)(id, SEL))method_setImplementation(m, (IMP)update_icon_view_visibility);
+/*
+ * Skip redundant -[STUIStatusBar reinitializeStatusBar] teardown/rebuild when the visual provider,
+ * orientation, mode, and bounds have not changed.
+ *
+ * SBWindowSceneStatusBarAssertionManager calls -reinitializeStatusBar every time the status bar's
+ * alpha transitions from 0 to >0 (every swipe-up app close and Cover Sheet presentation). Rebuilding
+ * STUIStatusBarVisualProvider_FixedSplit and re-solving its CoreAutoLayout constraints from scratch
+ * consumes 33-50% (70-120 ms) of those SpringBoard main-loop turns. When the status bar already has
+ * an attached foregroundView and identical provider class/mode/orientation/bounds, skipping the
+ * teardown preserves the live status bar without stalling the animation. Opt out with sb_status_reinit=1.
+ */
+static void (*original_stui_reinit)(id, SEL);
+static Ivar stui_ivar_visual_provider, stui_ivar_foreground_view;
+static SEL stui_sel_visual_provider_class, stui_sel_superview, stui_sel_mode, stui_sel_orientation, stui_sel_bounds;
+
+struct stui_state {
+	Class vp_actual_class;
+	Class vp_override_class;
+	long mode;
+	long orientation;
+	CGRect bounds;
+};
+static char stui_state_key;
+static unsigned stui_skipped, stui_ran;
+
+static void
+stui_reinitialize_guard(id self, SEL sel)
+{
+	/* Read _visualProvider / _foregroundView ivars directly: calling -visualProvider triggers _prepareVisualProviderIfNeeded! */
+	id vp = stui_ivar_visual_provider ? object_getIvar(self, stui_ivar_visual_provider) : nil;
+	id fg = stui_ivar_foreground_view ? object_getIvar(self, stui_ivar_foreground_view) : nil;
+	id fg_super = (fg != nil && stui_sel_superview) ? ((id (*)(id, SEL))objc_msgSend)(fg, stui_sel_superview) : nil;
+	Class vp_actual = vp != nil ? object_getClass(vp) : Nil;
+	Class vp_override = stui_sel_visual_provider_class ? ((Class (*)(id, SEL))objc_msgSend)(self, stui_sel_visual_provider_class) : Nil;
+	long mode = stui_sel_mode ? ((long (*)(id, SEL))objc_msgSend)(self, stui_sel_mode) : -1;
+	long orient = stui_sel_orientation ? ((long (*)(id, SEL))objc_msgSend)(self, stui_sel_orientation) : -1;
+	CGRect bounds = stui_sel_bounds ? ((CGRect (*)(id, SEL))objc_msgSend)(self, stui_sel_bounds) : (CGRect){ { 0, 0 }, { 0, 0 } };
+
+	if (vp != nil && fg != nil && fg_super == self && vp_actual != Nil && bounds.size.width > 0 && bounds.size.height > 0) {
+		CFDataRef saved = (CFDataRef)objc_getAssociatedObject(self, &stui_state_key);
+		if (saved != NULL && CFDataGetLength(saved) == (CFIndex)sizeof(struct stui_state)) {
+			const struct stui_state *st = (const struct stui_state *)CFDataGetBytePtr(saved);
+			/* -[STUIStatusBar setMode:] already updates _visualProvider in-place via modeUpdatedFromMode:,
+			 * so mode toggles (0 <-> 2 on Cover Sheet) do not need a full visual-provider teardown/rebuild. */
+			if (st->vp_actual_class == vp_actual && st->vp_override_class == vp_override &&
+			    st->orientation == orient &&
+			    st->bounds.origin.x == bounds.origin.x && st->bounds.origin.y == bounds.origin.y &&
+			    st->bounds.size.width == bounds.size.width && st->bounds.size.height == bounds.size.height) {
+				stui_skipped++;
+				if (dl_say && stui_skipped <= 16) {
+					say("darwin: SpringBoard: skipped redundant STUIStatusBar reinitializeStatusBar (#%u, %p %s m=%ld %.0fx%.0f)\n",
+					    stui_skipped, (void *)self, class_getName(vp_actual), mode, bounds.size.width, bounds.size.height);
+				}
+				return;
+			}
 		}
 	}
-	custom_controller = sel_registerName("customIconImageViewController");
-	{
-		Method effective = class_getInstanceMethod(icon_view_class, sel_registerName("effectiveContentVisibility"));
 
-		if (effective != NULL && class_respondsToSelector(icon_view_class, custom_controller)) {
-			original_effective_visibility = (long (*)(id, SEL))method_setImplementation(effective, (IMP)effective_visibility);
+	stui_ran++;
+	if (dl_say && stui_ran <= 12) {
+		say("darwin: SpringBoard: STUIStatusBar reinitializeStatusBar ran (#%u, %p vp=%d fg=%d sup=%d m=%ld o=%ld %.0fx%.0f)\n",
+		    stui_ran, (void *)self, vp != nil, fg != nil, fg_super == self, mode, orient, bounds.size.width, bounds.size.height);
+	}
+	original_stui_reinit(self, sel);
+
+	vp = stui_ivar_visual_provider ? object_getIvar(self, stui_ivar_visual_provider) : nil;
+	vp_actual = vp != nil ? object_getClass(vp) : Nil;
+	vp_override = stui_sel_visual_provider_class ? ((Class (*)(id, SEL))objc_msgSend)(self, stui_sel_visual_provider_class) : Nil;
+	mode = stui_sel_mode ? ((long (*)(id, SEL))objc_msgSend)(self, stui_sel_mode) : -1;
+	orient = stui_sel_orientation ? ((long (*)(id, SEL))objc_msgSend)(self, stui_sel_orientation) : -1;
+	bounds = stui_sel_bounds ? ((CGRect (*)(id, SEL))objc_msgSend)(self, stui_sel_bounds) : (CGRect){ { 0, 0 }, { 0, 0 } };
+	if (vp != nil && vp_actual != Nil && bounds.size.width > 0 && bounds.size.height > 0) {
+		struct stui_state cur = { vp_actual, vp_override, mode, orient, bounds };
+		CFDataRef data = CFDataCreate(NULL, (const UInt8 *)&cur, sizeof(cur));
+		if (data != NULL) {
+			objc_setAssociatedObject(self, &stui_state_key, (id)data, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+			CFRelease(data);
 		}
 	}
-	say("darwin: the home screen keeps its pages' icons and their visibility through swipes (sb_pages=0: as it was)\n");
+}
+
+static void
+status_bar_reinit_guard(void)
+{
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	Class cls = objc_getClass("STUIStatusBar");
+	Method m;
+
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && boot_arg(arguments, "sb_status_reinit=1")) {
+		say("darwin: STUIStatusBar reinitializeStatusBar: as it was (sb_status_reinit=1)\n");
+		return;
+	}
+	if (cls == Nil) {
+		return;
+	}
+	m = class_getInstanceMethod(cls, sel_registerName("reinitializeStatusBar"));
+	if (m == NULL) {
+		return;
+	}
+	stui_ivar_visual_provider = class_getInstanceVariable(cls, "_visualProvider");
+	stui_ivar_foreground_view = class_getInstanceVariable(cls, "_foregroundView");
+	stui_sel_visual_provider_class = class_respondsToSelector(cls, sel_registerName("_visualProviderClass")) ? sel_registerName("_visualProviderClass") : NULL;
+	stui_sel_superview = sel_registerName("superview");
+	stui_sel_mode = class_respondsToSelector(cls, sel_registerName("mode")) ? sel_registerName("mode") : NULL;
+	stui_sel_orientation = class_respondsToSelector(cls, sel_registerName("orientation")) ? sel_registerName("orientation") : NULL;
+	stui_sel_bounds = class_respondsToSelector(cls, sel_registerName("bounds")) ? sel_registerName("bounds") : NULL;
+	if (stui_ivar_visual_provider == NULL || stui_ivar_foreground_view == NULL || stui_sel_bounds == NULL) {
+		say("darwin: SpringBoard: STUIStatusBar reinitializeStatusBar guard skipped (missing ivars)\n");
+		return;
+	}
+	original_stui_reinit = (void (*)(id, SEL))method_setImplementation(m, (IMP)stui_reinitialize_guard);
+	say("darwin: SpringBoard skips redundant STUIStatusBar reinitializeStatusBar rebuilds (sb_status_reinit=1: as it was)\n");
 }
 
 /*
@@ -1800,6 +2012,8 @@ home_screen_pages(void)
 static void (*sb_uiview_set_bounds)(id, SEL, CGRect);
 static void (*sb_uiview_set_center)(id, SEL, CGPoint);
 static void (*sb_old_add_modifier)(id, SEL, id);
+static SEL sb_sel_animation_for_key, sb_sel_remove_animation_for_key;
+static volatile uint32_t sb_ever_held;
 
 static bool
 sb_hold_off(void)
@@ -1839,6 +2053,7 @@ sb_hold(id layer, const char *keyPath, const void *value, const char *type, size
 	((void (*)(id, SEL, id))objc_msgSend)(a, sel_registerName("setToValue:"), v);
 	((void (*)(id, SEL, double))objc_msgSend)(a, sel_registerName("setDuration:"), SB_HOLD_SECONDS);
 	((void (*)(id, SEL, id, id))objc_msgSend)(layer, sel_registerName("addAnimation:forKey:"), a, hk);
+	__atomic_store_n(&sb_ever_held, 1u, __ATOMIC_RELEASE);
 }
 
 static bool
@@ -1869,8 +2084,7 @@ sb_clip_set_center(id self, SEL cmd, CGPoint c)
 	id layer = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("layer"));
 	CGPoint old = ((CGPoint (*)(id, SEL))objc_msgSend)(layer, sel_registerName("position"));
 	long nm = sb_modifier_count(layer);
-	bool holding = ((id (*)(id, SEL, id))objc_msgSend)(layer, sel_registerName("animationForKey:"),
-	    ((id (*)(id, SEL, const char *))objc_msgSend)((id)objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), "darwin.hold.bounds")) != nil;
+	bool holding = ((id (*)(id, SEL, id))objc_msgSend)(layer, sb_sel_animation_for_key, (id)CFSTR("darwin.hold.bounds")) != nil;
 
 	sb_uiview_set_center(self, cmd, c);
 	/* (with its bounds: the position that went with them) */
@@ -1903,12 +2117,14 @@ static void
 sb_add_modifier(id self, SEL cmd, id modifier)
 {
 	sb_old_add_modifier(self, cmd, modifier);
-	for (int k = 0; k < 2; k++) {
-		id hk = ((id (*)(id, SEL, const char *))objc_msgSend)((id)objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"),
-		    k == 0 ? "darwin.hold.bounds" : "darwin.hold.position");
-		if (((id (*)(id, SEL, id))objc_msgSend)(self, sel_registerName("animationForKey:"), hk) != nil) {
-			((void (*)(id, SEL, id))objc_msgSend)(self, sel_registerName("removeAnimationForKey:"), hk);
-		}
+	if (!__atomic_load_n(&sb_ever_held, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	if (((id (*)(id, SEL, id))objc_msgSend)(self, sb_sel_animation_for_key, (id)CFSTR("darwin.hold.bounds")) != nil) {
+		((void (*)(id, SEL, id))objc_msgSend)(self, sb_sel_remove_animation_for_key, (id)CFSTR("darwin.hold.bounds"));
+	}
+	if (((id (*)(id, SEL, id))objc_msgSend)(self, sb_sel_animation_for_key, (id)CFSTR("darwin.hold.position")) != nil) {
+		((void (*)(id, SEL, id))objc_msgSend)(self, sb_sel_remove_animation_for_key, (id)CFSTR("darwin.hold.position"));
 	}
 }
 
@@ -1924,6 +2140,8 @@ sb_clip_hold_install(void)
 		say("darwin: SpringBoard: the card's clip hold: %s\n", clip == Nil ? "no _SBFActualClippingView" : "a method is missing");
 		return;
 	}
+	sb_sel_animation_for_key = sel_registerName("animationForKey:");
+	sb_sel_remove_animation_for_key = sel_registerName("removeAnimationForKey:");
 	sb_uiview_set_bounds = (void (*)(id, SEL, CGRect))method_getImplementation(b);
 	sb_uiview_set_center = (void (*)(id, SEL, CGPoint))method_getImplementation(c);
 	/* (the clipping view's own setBounds:/setCenter:, calling UIView's: no other view pays for it) */
@@ -1978,6 +2196,7 @@ darwin_springboard_init(void)
 	display_link_rates();
 	focus_updates_off();
 	home_screen_pages();
+	status_bar_reinit_guard();
 	/*
 	 * Everything the Metal driver says, it says with printf, and SpringBoard's standard output
 	 * goes nowhere -- so inside this process every refusal our driver prints has been invisible.

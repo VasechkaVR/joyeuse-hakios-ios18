@@ -8,10 +8,10 @@ For the complete **iPadOS 18.7.12 (`22H390`, `iPad7,11`, plain `arm64`) + Arctur
 
 | Category | Status |
 | --- | --- |
-| **Board/SoC data drivers** | All 8 cores (6× A55 + 2× A76) and OSM clocks (`cpufreq=1`), GICv3, virtual timer PPI 19, SPMI arbiter, PM6150/PM6150L power & volume keys (`buttons=1`), RTC, TSENS thermal sensors, UFS controller (`ufs=2`, `ufs_write=1`), UEFI framebuffer (`0x9C000000`, `1080x2400`). |
+| **Board/SoC data drivers** | All 8 cores (6× A55 + 2× A76) and OSM clocks (`cpufreq=1`, `l3=1` up to `1459 MHz`, `llcc=2` 256 KB CPUSS slice), heterogeneous Clutch big-core preference (`sched_big`), RPMh DDR bandwidth vote (`ddr-rpmh`), GICv3, virtual timer PPI 19, SPMI arbiter, PM6150/PM6150L power & volume keys (`buttons=1`), RTC, TSENS thermal sensors, UFS controller (`ufs=2`, `ufs_write=1`), UEFI framebuffer (`0x9C000000`, `1080x2400`). |
 | **Not in `soc.dtsi` on purpose** | `pins { }`: SM7125 splits TLMM GPIOs across separate tiles (west `0x03500000`, north `0x03900000`, south `0x03d00000`), whereas the generic pin helper takes a single base. |
-| **SM7125 carryover drivers** | Touch (`ft8756=1` Huaxing panel, `nt36675=1` Tianma), backlight (`backlight=2`, PM6150L WLED), battery & charger watchdog (`qg=1 charge=1`), torch (`torch=3`), haptics (`aw8624=5`), audio DSP & TAS2562 speaker (`adsp=1 adsp_after=15 sound=4`), WCN3990 Wi-Fi via `ath10k.o` (`modem=1 modem_after=45 wifi=1 if_attach_nx=3`), Adreno 618 GPU (`a618=8`). Vendor blobs live in gitignored `firmware/miatoll/fw/`. |
-| **Not yet verified / open** | USB CDC-ECM networking, WCN3990 Bluetooth (`bt=2`), camera, Adreno 618 GMEM binning (`metal_gmem=1`), GPU hang recovery. |
+| **SM7125 carryover drivers** | Touch (`ft8756=1` Huaxing panel, `nt36675=1` Tianma), backlight (`backlight=2`, PM6150L WLED), battery & charger watchdog (`qg=1 charge=1`), torch (`torch=3`), haptics (`aw8624=5`), audio DSP & stereo `TAS2562` + `WCD9375` earpiece (`adsp=1 adsp_after=15 sound=4`), WCN3990 Wi-Fi via `ath10k.o` (`modem=1 modem_after=15 wifi=1 if_attach_nx=3`), WCN3991 Bluetooth (`bt=2`), Adreno 618 GPU (`a618=8 a618_level=6`). Vendor blobs live in gitignored `firmware/miatoll/fw/`. |
+| **Not yet verified / open** | USB CDC-ECM networking, camera, Adreno 618 GMEM binning (`metal_gmem=1`), GPU hang recovery. |
 
 ## Loader & Storage Safety
 
