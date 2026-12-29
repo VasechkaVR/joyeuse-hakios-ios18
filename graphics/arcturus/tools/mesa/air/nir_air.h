@@ -443,6 +443,12 @@ struct air_shader_info {
     * runtime_address_bindings[k], 0 when nothing is bound there. */
    unsigned num_runtime_addresses;
    unsigned runtime_address_bindings[8];
+
+   /* Non-uniform dispatch grid constants in the same runtime-constants UBO:
+    * words 24..26 hold threads_per_grid (0 for indirect dispatch, which falls
+    * back to num_workgroups * local_size) and words 27..29 hold the sub-grid's
+    * base thread offset (base_group * full_local) added to global_invocation_id. */
+   bool has_grid_constants;
 };
 
 /* The word, field by field. A runtime that holds only `sampler_state` can call

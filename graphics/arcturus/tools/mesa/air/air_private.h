@@ -55,6 +55,7 @@ enum air_ptr_class {
     * on (air_to_nir.c, slot_at_zero).
     */
    AIR_PTR_SLOT,
+   AIR_PTR_LOCAL,         /* a non-escaping alloca lowered to its own nir_var_function_temp */
 };
 
 struct air_ptr {
@@ -205,6 +206,16 @@ struct air_ctx {
     * resolution is kept here, keyed by the offset + 1, and a load of a pointer from the same offset gives it back */
    struct hash_table *scratch_ptrs;
 
+   /* Per-alloca function-temp variables for non-escaping allocas (AIR_PTR_LOCAL): lets
+    * nir_opt_large_constants move constant-initialized local tables to constant_data (UBO)
+    * and ir3 keep small dynamic arrays (<= 256 B each) in registers instead of private memory. */
+   struct air_local {
+      nir_variable *var;
+      bool vec4;
+      unsigned size;
+   } *locals;
+   unsigned num_locals;
+
    /* ... and, for a callee whose return type is a STRUCT, one out-parameter per
     * member instead of one for the whole value: a NIR function parameter
     * carries a number, and a struct is a tree of values in this translator and
@@ -287,6 +298,8 @@ struct air_ctx {
       unsigned location;      /* gl_varying_slot or gl_frag_result */
       unsigned index;         /* dual-source index */
       nir_variable *var;
+      nir_variable *var2;     /* VARYING_SLOT_CLIP_DIST1 when clip_count > 4 */
+      unsigned clip_count;    /* >0 for air.clip_distance ([N x float] or scalar float) */
    } *outputs;
 
    unsigned scratch_size;
@@ -322,7 +335,7 @@ struct air_ctx {
    unsigned level_base_plus1[16];
    unsigned level_count[16];
    /* every other immediate naming that block (runtime_word), set with it */
-   nir_load_const_instr *rt_block_uses[32];
+   nir_load_const_instr *rt_block_uses[64];
    unsigned num_rt_block_uses;
 
    /* module-scope variables, by their air_global */

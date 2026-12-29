@@ -1005,6 +1005,60 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
    case AIR_PTR_SCRATCH:
       res = nir_load_scratch(&c->b, comps, bits, off, .align_mul = align);
       break;
+   case AIR_PTR_LOCAL: {
+      struct air_local *loc = &c->locals[ptr.binding];
+      if (off->bit_size != 32)
+         off = nir_u2u32(&c->b, off);
+      nir_deref_instr *base = nir_build_deref_var(&c->b, loc->var);
+      const bool is_const = nir_src_is_const(nir_src_for_ssa(off));
+      const uint32_t coff = is_const ? nir_src_as_uint(nir_src_for_ssa(off)) : 0;
+      if (loc->vec4) {
+         nir_deref_instr *d = is_const
+            ? nir_build_deref_array_imm(&c->b, base, coff >> 4)
+            : nir_build_deref_array(&c->b, base, nir_ushr_imm(&c->b, off, 4));
+         nir_def *v4 = nir_load_deref(&c->b, d);
+         if (comps == 4) {
+            res = v4;
+         } else if (is_const) {
+            res = nir_channel(&c->b, v4, (coff >> 2) & 3);
+         } else {
+            res = nir_vector_extract(&c->b, v4, nir_iand_imm(&c->b, nir_ushr_imm(&c->b, off, 2), 3));
+         }
+      } else {
+         nir_def *word = is_const ? NULL : nir_ushr_imm(&c->b, off, 2);
+         nir_def *got[NIR_MAX_VEC_COMPONENTS];
+         for (unsigned ci = 0; ci < comps; ci++) {
+            if (bits == 32) {
+               nir_deref_instr *d = is_const
+                  ? nir_build_deref_array_imm(&c->b, base, (coff >> 2) + ci)
+                  : nir_build_deref_array(&c->b, base, ci ? nir_iadd_imm(&c->b, word, ci) : word);
+               got[ci] = nir_load_deref(&c->b, d);
+            } else if (bits == 64) {
+               nir_deref_instr *dlo = is_const
+                  ? nir_build_deref_array_imm(&c->b, base, (coff >> 2) + 2 * ci)
+                  : nir_build_deref_array(&c->b, base, ci ? nir_iadd_imm(&c->b, word, 2 * ci) : word);
+               nir_deref_instr *dhi = is_const
+                  ? nir_build_deref_array_imm(&c->b, base, (coff >> 2) + 2 * ci + 1)
+                  : nir_build_deref_array(&c->b, base, nir_iadd_imm(&c->b, word, 2 * ci + 1));
+               got[ci] = nir_pack_64_2x32_split(&c->b, nir_load_deref(&c->b, dlo), nir_load_deref(&c->b, dhi));
+            } else {
+               const unsigned step = bits / 8;
+               if (is_const) {
+                  const uint32_t co = coff + ci * step;
+                  nir_def *w = nir_load_deref(&c->b, nir_build_deref_array_imm(&c->b, base, co >> 2));
+                  got[ci] = nir_u2uN(&c->b, nir_ushr_imm(&c->b, w, (co & 3) * 8), bits);
+               } else {
+                  nir_def *co = ci ? nir_iadd_imm(&c->b, off, ci * step) : off;
+                  nir_def *w = nir_load_deref(&c->b, nir_build_deref_array(&c->b, base, nir_ushr_imm(&c->b, co, 2)));
+                  nir_def *sh = nir_imul_imm(&c->b, nir_iand_imm(&c->b, co, 3), 8);
+                  got[ci] = nir_u2uN(&c->b, nir_ushr(&c->b, w, sh), bits);
+               }
+            }
+         }
+         res = comps == 1 ? got[0] : nir_vec(&c->b, got, comps);
+      }
+      break;
+   }
    case AIR_PTR_CONSTANT_DATA:
       res = nir_load_constant(&c->b, comps, bits, off, .base = 0, .range = c->nir->constant_data_size,
                               .align_mul = align);
@@ -1175,6 +1229,72 @@ air_store_ptr(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsigned al
       nir_store_scratch(&c->b, value, off, .align_mul = align,
                         .write_mask = BITFIELD_MASK(comps));
       return true;
+   case AIR_PTR_LOCAL: {
+      struct air_local *loc = &c->locals[ptr.binding];
+      if (off->bit_size != 32)
+         off = nir_u2u32(&c->b, off);
+      nir_deref_instr *base = nir_build_deref_var(&c->b, loc->var);
+      const bool is_const = nir_src_is_const(nir_src_for_ssa(off));
+      const uint32_t coff = is_const ? nir_src_as_uint(nir_src_for_ssa(off)) : 0;
+      const unsigned bits = value->bit_size;
+      if (loc->vec4) {
+         nir_deref_instr *d = is_const
+            ? nir_build_deref_array_imm(&c->b, base, coff >> 4)
+            : nir_build_deref_array(&c->b, base, nir_ushr_imm(&c->b, off, 4));
+         if (comps == 4) {
+            nir_store_deref(&c->b, d, value, 0xf);
+         } else if (is_const) {
+            const unsigned ch = (coff >> 2) & 3;
+            nir_def *splat = nir_vec4(&c->b, value, value, value, value);
+            nir_store_deref(&c->b, d, splat, 1u << ch);
+         } else {
+            nir_def *ch = nir_iand_imm(&c->b, nir_ushr_imm(&c->b, off, 2), 3);
+            nir_def *old = nir_load_deref(&c->b, d);
+            nir_def *out[4];
+            for (unsigned k = 0; k < 4; k++)
+               out[k] = nir_bcsel(&c->b, nir_ieq_imm(&c->b, ch, k), value, nir_channel(&c->b, old, k));
+            nir_store_deref(&c->b, d, nir_vec(&c->b, out, 4), 0xf);
+         }
+      } else {
+         nir_def *word = is_const ? NULL : nir_ushr_imm(&c->b, off, 2);
+         for (unsigned ci = 0; ci < comps; ci++) {
+            nir_def *v = comps == 1 ? value : nir_channel(&c->b, value, ci);
+            if (bits == 32) {
+               nir_deref_instr *d = is_const
+                  ? nir_build_deref_array_imm(&c->b, base, (coff >> 2) + ci)
+                  : nir_build_deref_array(&c->b, base, ci ? nir_iadd_imm(&c->b, word, ci) : word);
+               nir_store_deref(&c->b, d, v, 1);
+            } else if (bits == 64) {
+               nir_deref_instr *dlo = is_const
+                  ? nir_build_deref_array_imm(&c->b, base, (coff >> 2) + 2 * ci)
+                  : nir_build_deref_array(&c->b, base, ci ? nir_iadd_imm(&c->b, word, 2 * ci) : word);
+               nir_deref_instr *dhi = is_const
+                  ? nir_build_deref_array_imm(&c->b, base, (coff >> 2) + 2 * ci + 1)
+                  : nir_build_deref_array(&c->b, base, nir_iadd_imm(&c->b, word, 2 * ci + 1));
+               nir_store_deref(&c->b, dlo, nir_unpack_64_2x32_split_x(&c->b, v), 1);
+               nir_store_deref(&c->b, dhi, nir_unpack_64_2x32_split_y(&c->b, v), 1);
+            } else {
+               const unsigned step = bits / 8;
+               const uint32_t mask = (1u << bits) - 1;
+               if (is_const) {
+                  const uint32_t co = coff + ci * step;
+                  nir_deref_instr *d = nir_build_deref_array_imm(&c->b, base, co >> 2);
+                  const unsigned sh = (co & 3) * 8;
+                  nir_def *w = nir_iand_imm(&c->b, nir_load_deref(&c->b, d), ~(mask << sh));
+                  nir_store_deref(&c->b, d, nir_ior(&c->b, w, nir_ishl_imm(&c->b, nir_u2u32(&c->b, v), sh)), 1);
+               } else {
+                  nir_def *co = ci ? nir_iadd_imm(&c->b, off, ci * step) : off;
+                  nir_deref_instr *d = nir_build_deref_array(&c->b, base, nir_ushr_imm(&c->b, co, 2));
+                  nir_def *sh = nir_imul_imm(&c->b, nir_iand_imm(&c->b, co, 3), 8);
+                  nir_def *keep = nir_inot(&c->b, nir_ishl(&c->b, nir_imm_int(&c->b, mask), sh));
+                  nir_def *w = nir_iand(&c->b, nir_load_deref(&c->b, d), keep);
+                  nir_store_deref(&c->b, d, nir_ior(&c->b, w, nir_ishl(&c->b, nir_u2u32(&c->b, v), sh)), 1);
+               }
+            }
+         }
+      }
+      return true;
+   }
    case AIR_PTR_UBO:
    case AIR_PTR_CONSTANT_DATA:
       return air_error(c, "instruction: a store into constant memory");
@@ -1715,7 +1835,7 @@ enum air_sysval {
    AIR_SV_THREAD_POS_GRID, AIR_SV_THREAD_POS_TG, AIR_SV_TG_POS_GRID,
    AIR_SV_THREADS_PER_TG, AIR_SV_TGS_PER_GRID, AIR_SV_THREAD_INDEX_TG,
    AIR_SV_THREADS_PER_GRID, AIR_SV_SIMD_LANE, AIR_SV_SIMD_INDEX, AIR_SV_SIMD_WIDTH,
-   AIR_SV_SIMDS_PER_TG, AIR_SV_POSITION_IN_PATCH, AIR_SV_PATCH_ID,
+   AIR_SV_SIMDS_PER_TG, AIR_SV_QUAD_LANE, AIR_SV_POSITION_IN_PATCH, AIR_SV_PATCH_ID,
 };
 
 static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
@@ -1742,11 +1862,14 @@ static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
     * CS_MiniClusterCompaction take it as an input) */
    { "air.thread_execution_width", AIR_SV_SIMD_WIDTH },
    { "air.simdgroups_per_threadgroup", AIR_SV_SIMDS_PER_TG },
+   { "air.thread_index_in_quadgroup", AIR_SV_QUAD_LANE },
    /* a post-tessellation vertex function's: where in its patch the vertex lies
     * (barycentric for a triangle, (u, v) for a quad) and which patch */
    { "air.position_in_patch", AIR_SV_POSITION_IN_PATCH },
    { "air.patch_id", AIR_SV_PATCH_ID },
 };
+
+static nir_def *runtime_word(struct air_ctx *c, unsigned word);
 
 static nir_def *
 load_sysval(struct air_ctx *c, enum air_sysval sv)
@@ -1762,14 +1885,43 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
    case AIR_SV_SAMPLE_ID: return nir_load_sample_id(&c->b);
    case AIR_SV_SAMPLE_MASK_IN: return nir_load_sample_mask_in(&c->b);
    case AIR_SV_POINT_COORD: return nir_load_point_coord(&c->b);
-   case AIR_SV_THREAD_POS_GRID: return nir_load_global_invocation_id(&c->b, 32);
+   case AIR_SV_THREAD_POS_GRID: {
+      /* Non-uniform sub-grid dispatches place the sub-grid's base thread offset
+       * in runtime constants words 27..29 (zero for uniform / indirect grids). */
+      c->info->has_grid_constants = true;
+      nir_def *bx = runtime_word(c, 27);
+      nir_def *by = runtime_word(c, 28);
+      nir_def *bz = runtime_word(c, 29);
+      if (!bx || !by || !bz)
+         return NULL;
+      nir_def *local_gid = nir_iadd(&c->b,
+                                    nir_imul(&c->b, nir_load_workgroup_id(&c->b),
+                                             nir_load_workgroup_size(&c->b)),
+                                    nir_load_local_invocation_id(&c->b));
+      return nir_iadd(&c->b, nir_vec3(&c->b, bx, by, bz), local_gid);
+   }
    case AIR_SV_THREAD_POS_TG: return nir_load_local_invocation_id(&c->b);
-   case AIR_SV_TG_POS_GRID: return nir_load_workgroup_id(&c->b);
+   case AIR_SV_TG_POS_GRID:
+      return nir_iadd(&c->b, nir_load_workgroup_id(&c->b),
+                      nir_load_base_workgroup_id(&c->b, 32));
    case AIR_SV_THREADS_PER_TG: return nir_load_workgroup_size(&c->b);
    case AIR_SV_TGS_PER_GRID: return nir_load_num_workgroups(&c->b);
    case AIR_SV_THREAD_INDEX_TG: return nir_load_local_invocation_index(&c->b);
-   case AIR_SV_THREADS_PER_GRID:
-      return nir_imul(&c->b, nir_load_num_workgroups(&c->b), nir_load_workgroup_size(&c->b));
+   case AIR_SV_THREADS_PER_GRID: {
+      /* Direct dispatches pass the exact threads_per_grid in words 24..26;
+       * indirect dispatches (and harnesses leaving words 24..26 zero) fall back
+       * to num_workgroups * local_size. */
+      c->info->has_grid_constants = true;
+      nir_def *tx = runtime_word(c, 24);
+      nir_def *ty = runtime_word(c, 25);
+      nir_def *tz = runtime_word(c, 26);
+      if (!tx || !ty || !tz)
+         return NULL;
+      nir_def *tpg = nir_vec3(&c->b, tx, ty, tz);
+      nir_def *fallback = nir_imul(&c->b, nir_load_num_workgroups(&c->b),
+                                   nir_load_workgroup_size(&c->b));
+      return nir_bcsel(&c->b, nir_ine_imm(&c->b, tx, 0), tpg, fallback);
+   }
    case AIR_SV_SIMD_LANE: return nir_load_subgroup_invocation(&c->b);
    case AIR_SV_SIMD_INDEX: return nir_load_subgroup_id(&c->b);
    case AIR_SV_SIMD_WIDTH: return nir_load_subgroup_size(&c->b);
@@ -1779,6 +1931,8 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
     * to a constant whenever the workgroup size is one (ir3_nir.c).
     */
    case AIR_SV_SIMDS_PER_TG: return nir_load_num_subgroups(&c->b);
+   case AIR_SV_QUAD_LANE:
+      return nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), 3);
    case AIR_SV_POSITION_IN_PATCH: return nir_load_tess_coord(&c->b);
    case AIR_SV_PATCH_ID: return nir_load_primitive_id(&c->b);
    }
@@ -3482,6 +3636,10 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
          return translate_kernel_stage_in(c, node, param, t);
       unsigned slot = VARYING_SLOT_VAR0 + (*next_varying)++;
       const char *name = md_key_str(node, "air.arg_name");
+      int fk = md_key(node, "air.fragment_input");
+      const char *link_name = fk >= 0 ? md_str(node, fk + 1) : NULL;
+      if (!link_name || !link_name[0])
+         link_name = name;
       nir_variable *var = make_io_var(c, nir_var_shader_in, t, slot, name);
       var->data.driver_location = c->nir->num_inputs++;
       if (md_key(node, "air.flat") >= 0)
@@ -3493,7 +3651,7 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       var->data.centroid = md_key(node, "air.centroid") >= 0;
       var->data.sample = md_key(node, "air.sample") >= 0;
       if (c->nir->info.stage == MESA_SHADER_FRAGMENT)
-         add_varying(c, name, slot, air_nir_components(t), node);
+         add_varying(c, link_name, slot, air_nir_components(t), node);
       nir_def *loaded = nir_load_var(&c->b, var);
       if (io_is_boolean(t))
          loaded = nir_ine_imm(&c->b, loaded, 0);   /* see io_is_boolean */
@@ -3618,6 +3776,42 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
     * asked for, and nothing in this tree can check a vertex clip distance
     * numerically.
     */
+   if (location == VARYING_SLOT_CLIP_DIST0) {
+      /* Metal's [[clip_distance]] arrives as [N x float] (even for a scalar
+       * float, which Metal wraps as [1 x float]) or a scalar float. Pack up to
+       * 4 into VARYING_SLOT_CLIP_DIST0 and planes 4..7 into CLIP_DIST1, matching
+       * ir3's clip_mask / clip_distance_array_size convention. */
+      unsigned count = 0;
+      if (t->kind == AIR_TYPE_FLOAT) {
+         count = 1;
+      } else if (t->kind == AIR_TYPE_ARRAY && t->elem && t->elem->kind == AIR_TYPE_FLOAT &&
+                 t->count >= 1 && t->count <= 8) {
+         count = (unsigned)t->count;
+      } else {
+         return air_error(c, "interface: clip_distance output of unsupported shape");
+      }
+      c->nir->info.clip_distance_array_size =
+         MAX2(c->nir->info.clip_distance_array_size, count);
+      unsigned n0 = MIN2(count, 4u);
+      nir_variable *var = nir_variable_create(c->nir, nir_var_shader_out,
+                                              glsl_vec_type(n0), name ? name : "clip0");
+      var->data.location = VARYING_SLOT_CLIP_DIST0;
+      var->data.driver_location = c->nir->num_outputs++;
+      nir_variable *var2 = NULL;
+      if (count > 4) {
+         var2 = nir_variable_create(c->nir, nir_var_shader_out,
+                                    glsl_vec_type(count - 4), name ? name : "clip1");
+         var2->data.location = VARYING_SLOT_CLIP_DIST1;
+         var2->data.driver_location = c->nir->num_outputs++;
+      }
+      c->outputs[field].location = location;
+      c->outputs[field].index = index;
+      c->outputs[field].var = var;
+      c->outputs[field].var2 = var2;
+      c->outputs[field].clip_count = count;
+      return true;
+   }
+
    if (t->kind == AIR_TYPE_ARRAY || t->kind == AIR_TYPE_STRUCT) {
       const char *tn = md_key_str(node, "air.arg_type_name");
       if (t->kind == AIR_TYPE_ARRAY)
@@ -4513,6 +4707,120 @@ alloca_gets_pointer(struct air_ctx *c, const struct air_inst *a)
    return false;
 }
 
+/* Whether an entrypoint alloca has no escaping pointer uses (only GEP, pointer bitcast,
+ * aligned scalar/vector loads & stores, lifetime markers, and 4-byte-multiple memcpy/memset),
+ * so it can live in its own nir_var_function_temp variable (AIR_PTR_LOCAL). That lets
+ * nir_opt_large_constants move constant-initialized local tables into constant_data (UBO)
+ * and ir3 keep small dynamic arrays in registers while spilling only >256 B dynamic arrays. */
+static bool
+alloca_is_pure_local(struct air_ctx *c, const struct air_inst *a, uint64_t size, uint64_t count, bool *use_vec4)
+{
+   if (c->ret_deref != NULL || c->num_ret_fields != 0 || size == 0 || size > 65536)
+      return false;
+   if (getenv("ARCTURUS_ENGINE_KEEP_SCRATCH") != NULL)
+      return false;
+   if (type_has_pointer(a->aux_type, 8))
+      return false;
+
+   bool vec4 = false;
+   if (size >= 16 && (size % 16) == 0 && a->aux_type) {
+      if (a->aux_type->kind == AIR_TYPE_ARRAY && a->aux_type->elem &&
+          a->aux_type->elem->kind == AIR_TYPE_VECTOR && air_nir_components(a->aux_type->elem) == 4 &&
+          air_type_alloc_size(c->m, a->aux_type->elem) == 16) {
+         vec4 = true;
+      } else if (count > 1 && a->aux_type->kind == AIR_TYPE_VECTOR &&
+                 air_nir_components(a->aux_type) == 4 && air_type_alloc_size(c->m, a->aux_type) == 16) {
+         vec4 = true;
+      }
+   }
+
+   const struct air_function *f = c->fn;
+   for (unsigned bi = 0; f && bi < f->num_blocks; bi++) {
+      const struct air_block *blk = &f->blocks[bi];
+      for (unsigned i = 0; i < blk->num_insts; i++) {
+         const struct air_inst *in = blk->insts[i];
+         bool uses = false;
+         for (unsigned k = 0; k < in->num_operands; k++) {
+            if (derives_from(in->operands[k], a, 16)) {
+               uses = true;
+               break;
+            }
+         }
+         if (!uses)
+            continue;
+
+         switch (in->op) {
+         case AIR_OP_GEP:
+            for (unsigned k = 1; k < in->num_operands; k++) {
+               if (derives_from(in->operands[k], a, 16))
+                  return false;
+            }
+            break;
+         case AIR_OP_CAST:
+            if (!in->base.type || in->base.type->kind != AIR_TYPE_POINTER)
+               return false;
+            break;
+         case AIR_OP_LOAD:
+         case AIR_OP_STORE: {
+            const struct air_type *ty;
+            if (in->op == AIR_OP_LOAD) {
+               ty = in->base.type;
+            } else {
+               if (derives_from(in->operands[0], a, 16))
+                  return false;
+               ty = in->operands[0] ? in->operands[0]->type : NULL;
+            }
+            if (!ty)
+               return false;
+            if (ty->kind != AIR_TYPE_INT && ty->kind != AIR_TYPE_FLOAT &&
+                ty->kind != AIR_TYPE_HALF && ty->kind != AIR_TYPE_VECTOR)
+               return false;
+            const struct air_type *sc = air_type_scalar(ty);
+            if (!sc || (sc->kind != AIR_TYPE_INT && sc->kind != AIR_TYPE_FLOAT && sc->kind != AIR_TYPE_HALF))
+               return false;
+            unsigned bits = air_nir_bit_size(c, ty);
+            if (bits == 1)
+               bits = 8;
+            unsigned comps = air_nir_components(ty);
+            unsigned align = in->align ? in->align : MAX2(bits / 8, 1);
+            if (bits == 32 || bits == 64) {
+               if (align < 4)
+                  return false;
+            } else if (bits == 16) {
+               if (align < 2)
+                  return false;
+            } else if (bits != 8) {
+               return false;
+            }
+            if (bits != 32 || (comps != 1 && comps != 4) || (comps == 4 && align < 16))
+               vec4 = false;
+            break;
+         }
+         case AIR_OP_CALL: {
+            const struct air_value *callee = in->num_operands >= 1 ? in->operands[0] : NULL;
+            const char *cname = callee ? callee->name : NULL;
+            if (!cname)
+               return false;
+            if (!strncmp(cname, "llvm.lifetime.", 14))
+               break;
+            if (!strncmp(cname, "llvm.memcpy.", 12) || !strncmp(cname, "llvm.memset.", 12)) {
+               uint64_t bytes = 0;
+               if (in->num_operands < 4 || !air_const_uint(in->operands[3], &bytes) || (bytes % 4) != 0)
+                  return false;
+               break;
+            }
+            return false;
+         }
+         default:
+            return false;
+         }
+      }
+   }
+
+   *use_vec4 = vec4;
+   return true;
+}
+
 static bool
 translate_instruction(struct air_ctx *c, const struct air_inst *in)
 {
@@ -4826,6 +5134,24 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       }
 
       uint64_t size = air_type_alloc_size(c->m, in->aux_type) * count;
+      bool use_vec4 = false;
+      if (alloca_is_pure_local(c, in, size, count, &use_vec4)) {
+         const struct glsl_type *vtype = use_vec4
+            ? glsl_array_type(glsl_uvec4_type(), (unsigned)(size / 16), 0)
+            : glsl_array_type(glsl_uint_type(), (unsigned)((size + 3) / 4), 0);
+         nir_variable *var = nir_local_variable_create(c->b.impl, vtype, "air_local");
+         unsigned idx = c->num_locals++;
+         c->locals = reralloc(c->mem_ctx, c->locals, struct air_local, c->num_locals);
+         c->locals[idx] = (struct air_local){ .var = var, .vec4 = use_vec4, .size = (unsigned)size };
+         struct air_ptr p = {
+            .class = AIR_PTR_LOCAL,
+            .binding = idx,
+            .offset = nir_imm_int(&c->b, 0),
+            .pointee = in->aux_type,
+         };
+         air_set(c, &in->base, air_val_ptr(c, p));
+         return true;
+      }
       unsigned align = MAX2(in->align, air_type_abi_align(c->m, in->aux_type));
       c->scratch_size = ALIGN_POT(c->scratch_size, MAX2(align, 1));
       struct air_ptr p = {
@@ -5133,6 +5459,30 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
              c->nir->info.stage == MESA_SHADER_VERTEX &&
              c->outputs[i].var->data.location == VARYING_SLOT_POS) {
             nir_store_var(&c->b, c->outputs[i].var, nir_imm_zero(&c->b, 4, 32), 0xf);
+            continue;
+         }
+         if (c->outputs[i].clip_count > 0) {
+            unsigned n = c->outputs[i].clip_count;
+            nir_def *vals[8];
+            for (unsigned k = 0; k < n; k++) {
+               nir_def *el = NULL;
+               if (v->elems[i] && v->elems[i]->kind == AIR_VAL_AGG && k < v->elems[i]->num_elems &&
+                   v->elems[i]->elems[k] && v->elems[i]->elems[k]->kind == AIR_VAL_SSA) {
+                  el = v->elems[i]->elems[k]->def;
+               } else if (k == 0 && v->elems[i] && v->elems[i]->kind == AIR_VAL_SSA) {
+                  el = v->elems[i]->def;
+               }
+               if (!el)
+                  el = nir_imm_float(&c->b, 0.0f);
+               else if (el->bit_size != 32)
+                  el = nir_f2f32(&c->b, el);
+               vals[k] = el;
+            }
+            unsigned n0 = MIN2(n, 4u);
+            nir_store_var(&c->b, c->outputs[i].var, nir_vec(&c->b, vals, n0), BITFIELD_MASK(n0));
+            if (c->outputs[i].var2 && n > 4)
+               nir_store_var(&c->b, c->outputs[i].var2, nir_vec(&c->b, vals + 4, n - 4),
+                             BITFIELD_MASK(n - 4));
             continue;
          }
          if (!v->elems[i] || v->elems[i]->kind != AIR_VAL_SSA)
@@ -6912,16 +7262,24 @@ same_place(const struct air_ptr *a, const struct air_ptr *b)
 
 static bool
 resolve_pointer_phi_places(struct air_ctx *c, const struct air_inst *in, const bool *live,
-                           const int *taken_succ, unsigned my_block)
+                           const int *taken_succ, const int *rpo_pos, int my_rpo,
+                           unsigned my_block)
 {
    struct ptr_phi *pp = rzalloc(c->mem_ctx, struct ptr_phi);
    for (unsigned k = 0; k < in->num_operands; k++) {
-      if (!in->targets[k] || !live[in->targets[k]->index])
+      if (!in->targets[k])
          continue;
-      int taken = taken_succ[in->targets[k]->index];
-      if (taken >= 0 && taken != (int)my_block)
+      int pred_rpo = rpo_pos[in->targets[k]->index];
+      if (pred_rpo < 0)
          continue;
-      if (undef_operand(in->operands[k]))
+      if (pred_rpo < my_rpo) {
+         if (!live[in->targets[k]->index])
+            continue;
+         int taken = taken_succ[in->targets[k]->index];
+         if (taken >= 0 && taken != (int)my_block)
+            continue;
+      }
+      if (undef_operand(in->operands[k]) || in->operands[k] == &in->base)
          continue;
       struct hash_entry *e = _mesa_hash_table_search(c->values, in->operands[k]);
       if (!e)
@@ -6987,28 +7345,31 @@ store_pointer_phi_places(struct air_ctx *c, const struct ptr_phi *pp, const stru
 
 static bool
 resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *live,
-                    const int *taken_succ, unsigned my_block)
+                    const int *taken_succ, const int *rpo_pos, int my_rpo,
+                    unsigned my_block)
 {
    struct air_val *first = NULL;
    bool carried = false;   /* an operand over a loop edge, or offsets same_ptr cannot equate */
    bool nullable = false;  /* an operand that is `null` */
    for (unsigned k = 0; k < in->num_operands; k++) {
-      if (!in->targets[k] || !live[in->targets[k]->index])
+      if (!in->targets[k])
          continue;
-      /* AND THE EDGE, not just the block. A block whose branch folded still
-       * EXECUTES -- it is live -- but one of its two edges does not exist, and
-       * a phi on the far side of the one that does not must not count the
-       * operand arriving over it. Getting this wrong is not academic: it is
-       * exactly what the fifteen texture phis of fixed_frag_lph_cph look like,
-       * where `br i1 %144, label %null, label %join` folds to the null side
-       * and `%join`'s phi still saw an operand from the branching block. The
-       * refusal then said "a phi between pointers that name different places"
-       * about a shader that names one.
-       */
-      int taken = taken_succ[in->targets[k]->index];
-      if (taken >= 0 && taken != (int)my_block)
+      int pred_rpo = rpo_pos[in->targets[k]->index];
+      if (pred_rpo < 0)
          continue;
-      if (undef_operand(in->operands[k]))
+      /* Only forward predecessors (visited earlier in RPO) have had their live
+       * state and folded branch direction decided. A back-edge predecessor
+       * (pred_rpo >= my_rpo) has not been visited yet, so live[pred] is still
+       * false -- skipping it would drop the loop back-edge and freeze the
+       * pointer phi at its entry offset! */
+      if (pred_rpo < my_rpo) {
+         if (!live[in->targets[k]->index])
+            continue;
+         int taken = taken_succ[in->targets[k]->index];
+         if (taken >= 0 && taken != (int)my_block)
+            continue;
+      }
+      if (undef_operand(in->operands[k]) || in->operands[k] == &in->base)
          continue;
       /* `null` over an edge: the phi is the other operands' resource, or no pointer at all.
        * A constant is no translated value, so without this it looked like an operand over
@@ -7036,7 +7397,7 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
          first = v;
       else if (first->ptr.class != v->ptr.class || first->ptr.binding != v->ptr.binding ||
                first->ptr.is_image != v->ptr.is_image)
-         return resolve_pointer_phi_places(c, in, live, taken_succ, my_block);
+         return resolve_pointer_phi_places(c, in, live, taken_succ, rpo_pos, my_rpo, my_block);
       else if (!same_ptr(&first->ptr, &v->ptr))
          carried = true;
    }
@@ -7208,6 +7569,11 @@ translate_body(struct air_ctx *c)
 
    unsigned *order = rzalloc_array(c->mem_ctx, unsigned, MAX2(f->num_blocks, 1));
    unsigned num_order = reverse_post_order(c, f, order);
+   int *rpo_pos = rzalloc_array(c->mem_ctx, int, MAX2(f->num_blocks, 1));
+   for (unsigned i = 0; i < f->num_blocks; i++)
+      rpo_pos[i] = -1;
+   for (unsigned oi = 0; oi < num_order; oi++)
+      rpo_pos[order[oi]] = (int)oi;
 
    /* WHICH BLOCKS ARE ENTERED, which is not the same as which are reachable
     * in the CFG. A branch whose condition is already decided while translating
@@ -7263,7 +7629,7 @@ translate_body(struct air_ctx *c)
          if (in->op != AIR_OP_PHI)
             continue;
          if (in->base.type->kind == AIR_TYPE_POINTER) {
-            if (!resolve_pointer_phi(c, in, live, taken_succ, bi))
+            if (!resolve_pointer_phi(c, in, live, taken_succ, rpo_pos, (int)oi, bi))
                return false;
             continue;
          }
@@ -7462,6 +7828,8 @@ translate_body(struct air_ctx *c)
 
    /* the phi stores, now that every value exists */
    for (unsigned bi = 0; bi < f->num_blocks; bi++) {
+      if (!live[bi])
+         continue;
       const struct air_block *blk = &f->blocks[bi];
       for (unsigned i = 0; i < blk->num_insts; i++) {
          const struct air_inst *in = blk->insts[i];
@@ -7470,6 +7838,11 @@ translate_body(struct air_ctx *c)
          struct hash_entry *pe2 = c->ptr_phis ? _mesa_hash_table_search(c->ptr_phis, in) : NULL;
          if (pe2) {
             for (unsigned k = 0; k < in->num_operands; k++) {
+               if (!in->targets[k])
+                  continue;
+               int taken = taken_succ[in->targets[k]->index];
+               if (taken >= 0 && taken != (int)bi)
+                  continue;
                struct hash_entry *ce = _mesa_hash_table_search(c->phi_cursors, in->targets[k]);
                if (!ce || undef_operand(in->operands[k]))
                   continue;
@@ -7485,6 +7858,11 @@ translate_body(struct air_ctx *c)
          if (!re)
             continue; /* a phi in an unreachable block, or one of pointers */
          for (unsigned k = 0; k < in->num_operands; k++) {
+            if (!in->targets[k])
+               continue;
+            int taken = taken_succ[in->targets[k]->index];
+            if (taken >= 0 && taken != (int)bi)
+               continue;
             struct hash_entry *ce = _mesa_hash_table_search(c->phi_cursors, in->targets[k]);
             if (!ce)
                continue; /* an edge from a block the entry cannot reach */
