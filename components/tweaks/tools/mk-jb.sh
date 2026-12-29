@@ -113,6 +113,38 @@ ln -s /var/jb/usr/lib/TweakInject "$OUT/root/var/jb/Library/MobileSubstrate/Dyna
 	echo
 } >> "$OUT/root/var/jb/Library/dpkg/status"
 
+# Optional Frida server preinstall (FRIDA=1): fetches the rootless iphoneos-arm64 package, thins
+# frida-server and frida-agent.dylib to plain arm64 (no arm64e/PAC), and re-signs both ad-hoc so
+# HackiOS's AMFI stand-in grants CS_PLATFORM_BINARY while preserving frida-server's entitlements.
+if [ "${FRIDA:-0}" = "1" ]; then
+	FVER=${FRIDA_VERSION:-17.32.3}
+	FDEB=frida_${FVER}_iphoneos-arm64.deb
+	get "https://github.com/frida/frida/releases/download/$FVER/$FDEB" "$FDEB"
+	FTMP=$(mktemp -d); trap 'rm -rf "$TMP" "$EKTMP" "$FTMP"' EXIT
+	(cd "$FTMP" && ar x "$OUT/debs/$FDEB")
+	mkdir -p "$FTMP/data" "$FTMP/control"
+	tar -C "$FTMP/data" -xf "$FTMP"/data.tar.* 2>/dev/null || zstd -dc "$FTMP"/data.tar.zst | tar -C "$FTMP/data" -xf -
+	tar -C "$FTMP/control" -xf "$FTMP"/control.tar.* 2>/dev/null || zstd -dc "$FTMP"/control.tar.zst | tar -C "$FTMP/control" -xf -
+	LIPO=${LIPO:-$(command -v llvm-lipo || command -v lipo || echo "${THEOS:-$HOME/theos}/toolchain/linux/iphone/bin/lipo")}
+	mkdir -p "$OUT/root/var/jb/usr/sbin" "$OUT/root/var/jb/usr/lib/frida-1.0"
+	for rel in usr/sbin/frida-server usr/lib/frida-1.0/frida-agent.dylib; do
+		src="$FTMP/data/var/jb/$rel"
+		dst="$OUT/root/var/jb/$rel"
+		if [ -x "$LIPO" ] && file -b "$src" | grep -q "universal binary"; then
+			"$LIPO" "$src" -thin arm64 -output "$dst"
+		else
+			cp "$src" "$dst"
+		fi
+		chmod 755 "$dst"
+		resign_adhoc "$dst"
+	done
+	{
+		sed '/^$/d' "$FTMP/control/control"
+		echo "Status: install ok installed"
+		echo
+	} >> "$OUT/root/var/jb/Library/dpkg/status"
+fi
+
 # Newer versions of what the bootstrap carries, and anything else worth having before the first boot:
 # the bootstrap is a snapshot, and some of it is older than the repository (debianutils, launchctl).
 # apt on the phone would upgrade them, but only over the network and only after a boot, while what is

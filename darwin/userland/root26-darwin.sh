@@ -466,8 +466,8 @@ echo "/darwin/lib/libdarwin-coreimage.dylib iconservicesagent SpringBoard" >> $T
 # error, so that each call fails at once (components/apple-id/first-generation/inject_fairplay.c; DARWIN_FP_WATCH_ONLY=1
 # reverts to watching).
 echo "/darwin/lib/libdarwin-fairplay.dylib fairplayd.H2" >> $T/etc/inject.conf
-# CollectionsPoster, the WallpaperKit extension that draws the collections poster (src: components/wallpaper/inject_wallpaper.m)
-echo "/darwin/lib/libdarwin-wallpaper.dylib CollectionsPoster" >> $T/etc/inject.conf
+# CollectionsPoster & MercuryPosterExtension: WallpaperKit / iOS 18 fluid poster hooks (src: components/wallpaper/inject_wallpaper.m)
+echo "/darwin/lib/libdarwin-wallpaper.dylib CollectionsPoster MercuryPosterExtension" >> $T/etc/inject.conf
 # BlueTool: the job bluetoothd asks to boot its controller, which here the kernel boots (bsd/dev/board/bt_wcn6750.c, bt=2):
 # answered by the kernel's kern.darwin.bt_state (src: darwin/userland/inject_bluetool.c)
 echo "/darwin/lib/libdarwin-bluetool.dylib BlueTool" >> $T/etc/inject.conf
@@ -664,7 +664,22 @@ fi
 #  sets its own HOME to /usr/local/sapd-home, since the runner forces HOME=/var/mobile. The system image places
 #  sapd on the flash with SAPD_DIR, so the line is harmless when it is absent: exec fails and the store falls back.
 #  xtra_fetch waits, at a minute's pace, for the modem's GNSS receiver, which is there with modem=1 alone.)
-{ echo "/darwin/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/darwin/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+# Optional Frida daemon autostart: activates only when frida-server is staged in /var/jb
+# or persisted under /private/var/frida/ (var_store=1); create /private/var/frida/disable to skip.
+cat > "$T/bin/frida-start" <<'EOF'
+#!/var/jb/bin/sh
+export PATH=/var/jb/usr/bin:/var/jb/bin:/darwin/bin:/usr/bin:/bin:/usr/sbin:/sbin
+[ -f /private/var/frida/disable ] && exit 0
+if [ -x /private/var/frida/frida-server ]; then
+	mkdir -p /var/jb/usr/sbin /var/jb/usr/lib/frida-1.0
+	ln -sf /private/var/frida/frida-server /var/jb/usr/sbin/frida-server
+	[ -f /private/var/frida/frida-agent.dylib ] && ln -sf /private/var/frida/frida-agent.dylib /var/jb/usr/lib/frida-1.0/frida-agent.dylib
+fi
+[ -x /var/jb/usr/sbin/frida-server ] || exit 0
+exec /var/jb/usr/sbin/frida-server -l 0.0.0.0:27042
+EOF
+chmod 755 "$T/bin/frida-start"
+{ echo "/darwin/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; echo "/var/jb/bin/sh /darwin/bin/frida-start >> /var/frida.log &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/darwin/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # The image is what somebody would be handed to run this on a second phone, and two of the things put in it
 # are secrets: the Wi-Fi network's name and passphrase, and this machine's ssh keys. One small file each in
 # an image of megabytes: said here, and the image is then readable by its owner alone.

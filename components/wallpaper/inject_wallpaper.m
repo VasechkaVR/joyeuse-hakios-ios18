@@ -864,14 +864,297 @@ install_pr_fastpath(const char *args)
 	}
 }
 
+/*
+ * Dynamic Metal drawable scaling for MercuryPosterExtension (iOS 18 fluid wallpaper).
+ *
+ * MercuryPosterExtension renders a full-screen fluid shader in a single Metal pass per frame.
+ * At native 2x Retina (828x1792 = 1.48M px) on Adreno 618 sysmem, each frame takes 27-38 ms of
+ * GPU time, stalling -[ArcturusCommandBuffer commit] inside DarwinGPUUserClient::submit()
+ * gpuWait() for 25-31 ms (~22-29 fps, 56-78 ms latency). Dropping CAMetalLayer's drawableSize
+ * to a 400k-pixel budget (414x896 = 1.0x on iPhone11,8) ONLY while animating cuts GPU time to
+ * 8.3-11 ms (0.3 ms commit block, locked 60.0 fps); the moment WallpaperMetalView's display
+ * link pauses or unlockProgress settles at an endpoint, native 2x resolution is restored
+ * synchronously before runningboardd suspends the extension so the static Lock/Home screen
+ * stays razor-sharp. Opt out with wallpaper_metal_scale=0, or force a fixed scale with
+ * wallpaper_metal_scale=N (e.g. 1.0 or 1.25).
+ */
+#define WP_METAL_MAX_FAST_PIXELS 400000.0
+
+static id (*orig_ml_next)(id, SEL);
+static void (*orig_ml_set_dsize)(id, SEL, CGSize);
+static void (*orig_ml_set_scale)(id, SEL, CGFloat);
+static id (*orig_ml_dl_create)(id, SEL, id, SEL);
+static void (*orig_ml_dl_set_paused)(id, SEL, BOOL);
+static void (*orig_ml_dl_invalidate)(id, SEL);
+static void (*orig_ml_update)(id, SEL, id, id, id);
+
+static BOOL ml_fast_mode;
+static BOOL ml_in_settle;
+static double ml_forced_scale;
+static CGFloat ml_native_scale = 2.0;
+static CALayer *ml_layer;
+static uintptr_t ml_dl_ptr;
+static id ml_dl_target; /* unretained: WallpaperMetalView owns the CADisplayLink */
+static SEL ml_dl_sel;
+static unsigned ml_sharp_frames;
+
+static CGSize
+ml_fast_size_for_bounds(CGRect b)
+{
+	double bw = b.size.width, bh = b.size.height;
+	double s;
+
+	if (bw <= 0.0 || bh <= 0.0) return (CGSize){ 0, 0 };
+	if (ml_forced_scale > 0.0) {
+		s = ml_forced_scale;
+	} else {
+		s = 1.0;
+		if (bw * bh > WP_METAL_MAX_FAST_PIXELS) {
+			s = sqrt(WP_METAL_MAX_FAST_PIXELS / (bw * bh));
+		}
+	}
+	if (s > ml_native_scale) s = ml_native_scale;
+	return CGSizeMake(round(bw * s), round(bh * s));
+}
+
+static void
+ml_apply_res(CALayer *layer, BOOL fast)
+{
+	if (layer == nil || orig_ml_set_scale == NULL || orig_ml_set_dsize == NULL) return;
+	CGRect b = [layer bounds];
+	if (b.size.width <= 0.0 || b.size.height <= 0.0) return;
+	CGSize target_size = fast ? ml_fast_size_for_bounds(b)
+	                          : CGSizeMake(round(b.size.width * ml_native_scale), round(b.size.height * ml_native_scale));
+	CGFloat target_scale = fast ? (target_size.width / b.size.width) : ml_native_scale;
+	CGSize cur_ds = ((CGSize (*)(id, SEL))objc_msgSend)(layer, @selector(drawableSize));
+
+	if (fabs([layer contentsScale] - target_scale) > 0.01) {
+		orig_ml_set_scale(layer, @selector(setContentsScale:), target_scale);
+	}
+	if (fabs(cur_ds.width - target_size.width) > 1.0 || fabs(cur_ds.height - target_size.height) > 1.0) {
+		orig_ml_set_dsize(layer, @selector(setDrawableSize:), target_size);
+	}
+}
+
+static void
+ml_trigger_sharp_settle(void)
+{
+	if (!ml_fast_mode || ml_in_settle || ml_forced_scale > 0.0) return;
+	ml_fast_mode = NO;
+	ml_in_settle = YES;
+	ml_apply_res(ml_layer, NO);
+	if (ml_dl_target != nil && ml_dl_sel != NULL) {
+		((void (*)(id, SEL))objc_msgSend)(ml_dl_target, ml_dl_sel);
+	}
+	ml_in_settle = NO;
+}
+
+static id
+ml_next_drawable(id self, SEL sel)
+{
+	if ([NSThread isMainThread]) {
+		if (ml_layer != (CALayer *)self) {
+			[ml_layer release];
+			ml_layer = [(CALayer *)self retain];
+		}
+		ml_apply_res((CALayer *)self, ml_fast_mode || ml_forced_scale > 0.0);
+		if (!ml_fast_mode && ml_forced_scale <= 0.0) {
+			ml_sharp_frames++;
+		}
+	}
+	return orig_ml_next(self, sel);
+}
+
+static void
+ml_set_drawable_size(id self, SEL sel, CGSize sz)
+{
+	if ([NSThread isMainThread]) {
+		if (ml_layer != (CALayer *)self) {
+			[ml_layer release];
+			ml_layer = [(CALayer *)self retain];
+		}
+		if (ml_fast_mode || ml_forced_scale > 0.0) {
+			CGSize fs = ml_fast_size_for_bounds([(CALayer *)self bounds]);
+			if (fs.width > 0.0 && (sz.width > fs.width + 1.0 || sz.height > fs.height + 1.0)) {
+				sz = fs;
+			}
+		}
+	}
+	orig_ml_set_dsize(self, sel, sz);
+}
+
+static void
+ml_set_contents_scale(id self, SEL sel, CGFloat sc)
+{
+	static Class metal_cls;
+	if (metal_cls == Nil) metal_cls = objc_getClass("CAMetalLayer");
+	if (metal_cls != Nil && [self isKindOfClass:metal_cls] && [NSThread isMainThread]) {
+		if (sc > 1.0 && !ml_fast_mode && ml_forced_scale <= 0.0) {
+			ml_native_scale = sc;
+		}
+		if (ml_fast_mode || ml_forced_scale > 0.0) {
+			CGRect b = [(CALayer *)self bounds];
+			CGSize fs = ml_fast_size_for_bounds(b);
+			if (fs.width > 0.0) sc = fs.width / b.size.width;
+		}
+	}
+	orig_ml_set_scale(self, sel, sc);
+}
+
+static id
+ml_dl_create(id self, SEL sel, id target, SEL dl_sel)
+{
+	id dl = orig_ml_dl_create(self, sel, target, dl_sel);
+
+	if (dl != nil && target != nil && dl_sel != NULL &&
+	    strstr(object_getClassName(target), "WallpaperMetalView") != NULL) {
+		ml_dl_ptr = (uintptr_t)dl;
+		ml_dl_target = target;
+		ml_dl_sel = dl_sel;
+	}
+	return dl;
+}
+
+static void
+ml_dl_set_paused(id self, SEL sel, BOOL paused)
+{
+	if ([NSThread isMainThread] && (uintptr_t)self == ml_dl_ptr && ml_forced_scale <= 0.0) {
+		if (!paused && !ml_in_settle) {
+			ml_fast_mode = YES;
+		} else if (paused && ml_fast_mode) {
+			ml_trigger_sharp_settle();
+		}
+	}
+	orig_ml_dl_set_paused(self, sel, paused);
+}
+
+static void
+ml_dl_invalidate(id self, SEL sel)
+{
+	if ((uintptr_t)self == ml_dl_ptr) {
+		ml_dl_ptr = 0;
+		ml_dl_target = nil;
+		ml_dl_sel = NULL;
+	}
+	orig_ml_dl_invalidate(self, sel);
+}
+
+static void
+ml_delegate_did_update(id self, SEL sel, id renderer, id env, id trans)
+{
+	if (![NSThread isMainThread] || ml_forced_scale > 0.0) {
+		orig_ml_update(self, sel, renderer, env, trans);
+		return;
+	}
+	SEL prog_sel = @selector(unlockProgress);
+	SEL anim_sel = @selector(animationSettings);
+	SEL dur_sel = @selector(duration);
+	BOOL has_prog = env != nil && [env respondsToSelector:prog_sel];
+	double p = has_prog ? ((double (*)(id, SEL))objc_msgSend)(env, prog_sel) : -1.0;
+	id anim = (trans != nil && [trans respondsToSelector:anim_sel]) ? ((id (*)(id, SEL))objc_msgSend)(trans, anim_sel) : nil;
+	double dur = (anim != nil && [anim respondsToSelector:dur_sel]) ? ((double (*)(id, SEL))objc_msgSend)(anim, dur_sel) : 0.0;
+	BOOL endpoint = has_prog && (p <= 0.002 || p >= 0.998) && dur <= 0.001;
+
+	if ((has_prog && p > 0.002 && p < 0.998) || dur > 0.001) {
+		ml_fast_mode = YES;
+		orig_ml_update(self, sel, renderer, env, trans);
+		return;
+	}
+	if (endpoint && ml_fast_mode) {
+		BOOL dl_paused = (ml_dl_ptr == 0) ||
+		    ((BOOL (*)(id, SEL))objc_msgSend)((id)ml_dl_ptr, @selector(isPaused));
+		if (dl_paused) {
+			unsigned before = ml_sharp_frames;
+			ml_fast_mode = NO;
+			ml_apply_res(ml_layer, NO);
+			orig_ml_update(self, sel, renderer, env, trans);
+			if (ml_sharp_frames == before && ml_dl_target != nil && ml_dl_sel != NULL) {
+				ml_in_settle = YES;
+				((void (*)(id, SEL))objc_msgSend)(ml_dl_target, ml_dl_sel);
+				ml_in_settle = NO;
+			}
+			return;
+		}
+	}
+	orig_ml_update(self, sel, renderer, env, trans);
+}
+
+static void
+install_metal_scale_hook(const char *args)
+{
+	const char *at = strstr(args, "wallpaper_metal_scale=");
+
+	if (at != NULL && (at == args || at[-1] == ' ')) {
+		double v = atof(at + strlen("wallpaper_metal_scale="));
+		if (v <= 0.0) {
+			say(@"darwin: wallpaper: dynamic Metal resolution scaling disabled (wallpaper_metal_scale=0)");
+			return;
+		}
+		ml_forced_scale = v;
+	}
+
+	Class ml = objc_getClass("CAMetalLayer");
+	Method mn = ml ? class_getInstanceMethod(ml, @selector(nextDrawable)) : NULL;
+	Method md = ml ? class_getInstanceMethod(ml, @selector(setDrawableSize:)) : NULL;
+	Method ms = class_getInstanceMethod(objc_getClass("CALayer"), @selector(setContentsScale:));
+	if (mn == NULL || md == NULL || ms == NULL) return;
+
+	orig_ml_next = (id (*)(id, SEL))method_setImplementation(mn, (IMP)ml_next_drawable);
+	orig_ml_set_dsize = (void (*)(id, SEL, CGSize))method_setImplementation(md, (IMP)ml_set_drawable_size);
+	orig_ml_set_scale = (void (*)(id, SEL, CGFloat))method_setImplementation(ms, (IMP)ml_set_contents_scale);
+
+	Class dl = objc_getClass("CADisplayLink");
+	Method mc = dl ? class_getClassMethod(dl, @selector(displayLinkWithTarget:selector:)) : NULL;
+	Method mp = dl ? class_getInstanceMethod(dl, @selector(setPaused:)) : NULL;
+	Method mi = dl ? class_getInstanceMethod(dl, @selector(invalidate)) : NULL;
+	if (mc != NULL) orig_ml_dl_create = (id (*)(id, SEL, id, SEL))method_setImplementation(mc, (IMP)ml_dl_create);
+	if (mp != NULL) orig_ml_dl_set_paused = (void (*)(id, SEL, BOOL))method_setImplementation(mp, (IMP)ml_dl_set_paused);
+	if (mi != NULL) orig_ml_dl_invalidate = (void (*)(id, SEL))method_setImplementation(mi, (IMP)ml_dl_invalidate);
+
+	SEL usel = @selector(renderer:didUpdateEnvironment:withTransition:);
+	const char *main_img = wp_main_executable_image();
+	if (main_img != NULL) {
+		unsigned int nc = 0;
+		const char **names = objc_copyClassNamesForImage(main_img, &nc);
+		if (names != NULL) {
+			for (unsigned int i = 0; i < nc && orig_ml_update == NULL; i++) {
+				Class cls = objc_getClass(names[i]);
+				unsigned int nm = 0;
+				Method *ms2 = cls ? class_copyMethodList(cls, &nm) : NULL;
+				for (unsigned int j = 0; j < nm; j++) {
+					if (method_getName(ms2[j]) == usel && wp_delegate_method_ok(ms2[j])) {
+						orig_ml_update = (void (*)(id, SEL, id, id, id))method_setImplementation(ms2[j], (IMP)ml_delegate_did_update);
+						break;
+					}
+				}
+				free(ms2);
+			}
+			free(names);
+		}
+	}
+	if (ml_forced_scale > 0.0) {
+		say([NSString stringWithFormat:@"darwin: wallpaper: %s Metal drawable fixed at %.2fx (wallpaper_metal_scale=0: native)",
+		    getprogname(), ml_forced_scale]);
+	} else {
+		say([NSString stringWithFormat:@"darwin: wallpaper: %s dynamic Metal scaling active (<=400k px in motion, native Retina at rest; wallpaper_metal_scale=0: native)",
+		    getprogname()]);
+	}
+}
+
 __attribute__((constructor)) static void
 start(void)
 {
 	char args[1024] = "";
 	size_t size = sizeof(args) - 1;
+	const char *prog = getprogname();
+	BOOL is_mercury = prog != NULL && strcmp(prog, "MercuryPosterExtension") == 0;
 
 	sysctlbyname("kern.bootargs", args, &size, NULL, 0);
 	install_rate_hooks(args);
+	if (is_mercury) {
+		install_metal_scale_hook(args);
+		return;
+	}
 	install_pr_fastpath(args);
 	if (wp_boot_arg(args, "wallpaper_raster=0")) {
 		say(@"darwin: wallpaper: shapes left as they are (wallpaper_raster=0)");
