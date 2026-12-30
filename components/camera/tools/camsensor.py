@@ -37,6 +37,21 @@ import sys
 
 
 def symbols(data):
+    v14 = b'Parameter Parser V1.4.' in data[:0x60]
+    if v14:
+        et_off, count = struct.unpack_from('<II', data, 0x98)
+        entries = [struct.unpack_from('<3Q', data, et_off + 24 * i) for i in range(count)]
+        table, table_sz = entries[0][1], entries[0][2]
+        pool = entries[1][1]
+        syms, order, at = {}, [], table
+        while at + 0x48 <= table + table_sz:
+            sid = struct.unpack_from('<Q', data, at)[0]
+            name = data[at + 8:at + 40].split(b'\0')[0].decode('latin1')
+            _, _, ref, size = struct.unpack_from('<4Q', data, at + 40)
+            syms[sid] = (name, ref, size)
+            order.append(sid)
+            at += 0x48
+        return syms, order, pool, True
     count = struct.unpack_from('<I', data, 0xa4)[0]
     entries = [struct.unpack_from('<3I', data, 0xa8 + 12 * i) for i in range(count)]
     table, pool = entries[0][1], entries[1][1]
@@ -48,16 +63,17 @@ def symbols(data):
         syms[sid] = (name, ref, size)
         order.append(sid)
         at += 0x38
-    return syms, order, pool
+    return syms, order, pool, False
 
 
 def main():
     if len(sys.argv) < 3:
         sys.exit(__doc__)
     data = open(sys.argv[1], 'rb').read()
-    if not data.startswith(b'QTI Chromatix Header') or b'Parameter Parser V3.0.1' not in data[:0x60]:
+    if not data.startswith(b'QTI Chromatix Header') or (
+            b'Parameter Parser V3.0.1' not in data[:0x60] and b'Parameter Parser V1.4.' not in data[:0x60]):
         sys.exit('camsensor.py: not a module file of the kind known here')
-    syms, order, pool = symbols(data)
+    syms, order, pool, v14 = symbols(data)
 
     def value(sid):
         _, ref, size = syms[sid]
@@ -65,39 +81,66 @@ def main():
 
     def words(sid):
         v = value(sid)
-        return struct.unpack('<%dI' % (len(v) // 4), v)
+        return struct.unpack('<%d%s' % (len(v) // (8 if v14 else 4), 'Q' if v14 else 'I'), v)
 
     # the sensor driver's structure: slave address, address/data bytes of the id read, id address, id, mask, power sequences
-    driver = struct.unpack_from('<20I', data, pool)
-    slave, address_bytes, data_bytes, id_address, chip_id, id_mask = driver[7], driver[8], driver[9], driver[10], driver[11], \
-        driver[12]
+    if v14:
+        sd = value(next(s for s in order if syms[s][0] == 'sensorDriverData'))
+        driver = struct.unpack_from('<20Q', sd, 0)
+        slave, address_bytes, data_bytes, id_address, chip_id, id_mask = driver[5], driver[6], driver[7], driver[8], driver[9], \
+            driver[10]
+        pwr_pairs = (('pwrup', driver[12:14]), ('pwrdn', driver[14:16]))
+    else:
+        driver = struct.unpack_from('<20I', data, pool)
+        slave, address_bytes, data_bytes, id_address, chip_id, id_mask = driver[7], driver[8], driver[9], driver[10], driver[11], \
+            driver[12]
+        pwr_pairs = (('pwrup', driver[14:16]), ('pwrdn', driver[16:18]))
     power = {}
-    for name, (count, sid) in (('pwrup', driver[14:16]), ('pwrdn', driver[16:18])):
+    for name, (count, sid) in pwr_pairs:
         w = words(sid)
         power[name] = [w[i:i + 3] for i in range(0, min(len(w), 3 * count), 3)]
-    # the resolutions: a 196-byte element each
     res_sid = next(s for s in order if syms[s][0] == 'resolutionData')
     raw = value(res_sid)
-    modes, mode_tables, cfa = [], [], []
-    for k in range(len(raw) // 196):
-        w = struct.unpack_from('<49I', raw, 196 * k)
-        fps = struct.unpack_from('<d', raw, 196 * k + 40)[0]
-        stream = struct.unpack_from('<8I', value(w[2]))
-        data_type, x, y, width, height = stream[1:6]
-        lanes, settle, cphy, writes_sid = w[14], w[17], w[18], w[24]
-        modes.append((width, height, x, y, lanes, cphy, settle, w[7], w[3], w[4], int(fps * 1000), data_type))
-        cfa.append(CFA.get(w[0], str(w[0])))
-        mode_tables.append(('res%d' % k, regsetting(data, pool, syms, value, writes_sid)))
+    modes, mode_tables, cfa, mode_sids = [], [], [], set()
+    if v14:
+        n_modes = sum(1 for s in order if syms[s][0] == 'streamConfiguration')
+        elem_sz = len(raw) // n_modes if n_modes else 0
+        for k in range(n_modes):
+            e = raw[elem_sz * k:elem_sz * (k + 1)]
+            w = struct.unpack_from('<%dQ' % (elem_sz // 8), e, 0)
+            fps = struct.unpack_from('<d', e, 0x50)[0]
+            stream = struct.unpack_from('<8Q', value(w[2]))
+            data_type, x, y, width, height = stream[1:6]
+            lanes, settle, cphy, writes_sid = w[11], w[14], w[15], w[19]
+            modes.append((width, height, x, y, lanes, cphy, settle, w[7], w[3], w[4], int(fps * 1000), data_type))
+            cfa.append(CFA.get(w[0], str(w[0])))
+            mode_sids.add(writes_sid)
+            mode_tables.append(('res%d' % k, regsetting(data, pool, syms, value, writes_sid, True)))
+    else:
+        for k in range(len(raw) // 196):
+            w = struct.unpack_from('<49I', raw, 196 * k)
+            fps = struct.unpack_from('<d', raw, 196 * k + 40)[0]
+            stream = struct.unpack_from('<8I', value(w[2]))
+            data_type, x, y, width, height = stream[1:6]
+            lanes, settle, cphy, writes_sid = w[14], w[17], w[18], w[24]
+            modes.append((width, height, x, y, lanes, cphy, settle, w[7], w[3], w[4], int(fps * 1000), data_type))
+            cfa.append(CFA.get(w[0], str(w[0])))
+            mode_sids.add(writes_sid)
+            mode_tables.append(('res%d' % k, regsetting(data, pool, syms, value, writes_sid, False)))
     lane_sid = next((s for s in order if syms[s][0] == 'laneAssign'), None)
-    lane_assign = struct.unpack('<H', value(lane_sid))[0] if lane_sid is not None and syms[lane_sid][2] == 2 else 0
+    if lane_sid is not None and syms[lane_sid][2] == 2:
+        lane_assign = struct.unpack('<H', value(lane_sid))[0]
+    elif lane_sid is not None and v14 and syms[lane_sid][2] == 8:
+        lane_assign = struct.unpack('<Q', value(lane_sid))[0] & 0xffff
+    else:
+        lane_assign = 0
 
     roles = {'regToRealGain': ['on', 'off', 'holdon', 'holdoff'], 'initSettings': ['init'], 'testPatternData': ['tpgoff', 'tpgon']}
     tables, after, used = [], '', {}
-    mode_sids = {struct.unpack_from('<49I', raw, 196 * k)[24] for k in range(len(raw) // 196)}
     for sid in order:
         name = syms[sid][0]
         if name != 'regSetting':
-            if name not in ('slaveAddr', 'registerData', 'delayUs'):
+            if name not in ('slaveAddr', 'registerData', 'delayUs', 'regMask'):
                 after = name
             continue
         if sid in mode_sids:
@@ -106,7 +149,7 @@ def main():
         n = used.get(after, 0)
         used[after] = n + 1
         if n < len(names):
-            tables.append((names[n], regsetting(data, pool, syms, value, sid)))
+            tables.append((names[n], regsetting(data, pool, syms, value, sid, v14)))
     tables = mode_tables + tables
 
     print(f'camsensor.py: slave {slave:#x}, id {chip_id:#x} at {id_address:#x} ({address_bytes}/{data_bytes} bytes, mask {id_mask:#x}), '
@@ -138,19 +181,25 @@ def main():
     print(f'camsensor.py: {sys.argv[2]}: {len(out)} bytes')
 
 
-TYPES = {0: 'MCLK', 1: 'VANA', 2: 'VDIG', 3: 'VIO', 4: 'VAF', 8: 'RESET', 9: 'STANDBY'}
+TYPES = {0: 'MCLK', 1: 'VANA', 2: 'VDIG', 3: 'VIO', 4: 'VAF', 6: 'CUSTOM1', 7: 'CUSTOM2', 8: 'RESET', 9: 'STANDBY'}
 CFA = {0: 'BGGR', 1: 'GBRG', 2: 'GRBG', 3: 'RGGB', 4: 'mono'}
 
 
-def regsetting(data, pool, syms, value, sid):
+def regsetting(data, pool, syms, value, sid, v14=False):
     """An array of register settings: (address, data, address bytes, data bytes, operation, delay in us) each."""
     _, ref, size = syms[sid]
     writes = []
-    for k in range(size // 40):
+    stride = 80 if v14 else 40
+    fmt = '<10Q' if v14 else '<10I'
+    for k in range(size // stride):
         (has_slave, slave_sid, address, count, data_sid, address_bytes, data_bytes, operation, has_delay,
-         delay_sid) = struct.unpack_from('<10I', data, pool + ref + 40 * k)
-        values = struct.unpack('<%dI' % (len(value(data_sid)) // 4), value(data_sid))
-        delay = struct.unpack('<I', value(delay_sid))[0] if has_delay else 0
+         delay_sid) = struct.unpack_from(fmt, data, pool + ref + stride * k)
+        dv = value(data_sid)
+        if v14 and len(dv) >= 8 * max(count, 1):
+            values = struct.unpack('<%dQ' % (len(dv) // 8), dv)
+        else:
+            values = struct.unpack('<%dI' % (len(dv) // 4), dv)
+        delay = struct.unpack('<Q' if v14 else '<I', value(delay_sid))[0] if has_delay else 0
         for v in values[:max(count, 1)]:
             writes.append((address, v, address_bytes, data_bytes, operation, delay))
     return writes

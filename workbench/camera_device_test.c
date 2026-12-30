@@ -93,7 +93,7 @@ typedef struct {
 } mach_timebase_info_data_t;
 
 #define CF_MAGIC                0x43464f42      /* (a block, or anything else not made here, has none: never counted) */
-enum { T_STRING = 1, T_NUMBER, T_BOOLEAN, T_DICTIONARY, T_ARRAY, T_SET, T_POOL, T_PIXEL_BUFFER, T_CLOCK, T_OTHER, T_DERIVED };
+enum { T_STRING = 1, T_NUMBER, T_BOOLEAN, T_NULL, T_DICTIONARY, T_ARRAY, T_SET, T_POOL, T_PIXEL_BUFFER, T_CLOCK, T_OTHER, T_DERIVED };
 
 struct cf {
 	uint32_t        magic;
@@ -126,8 +126,10 @@ static void derived_finalize(struct cf *o);
 #define CFSTR(s)                ({ static struct cf cfstr_ = CF_CONSTANT(T_STRING, .string = (s)); (CFStringRef)&cfstr_; })
 
 static struct cf true_object = CF_CONSTANT(T_BOOLEAN, .number = 1), false_object = CF_CONSTANT(T_BOOLEAN, .number = 0);
+static struct cf null_object = CF_CONSTANT(T_NULL);
 #define kCFBooleanTrue          ((CFBooleanRef)&true_object)
 #define kCFBooleanFalse         ((CFBooleanRef)&false_object)
+#define kCFNull                 ((CFTypeRef)&null_object)
 static const int kCFTypeArrayCallBacks, kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, kCFTypeSetCallBacks;
 static struct cf cv_keys[6] = {
 	CF_CONSTANT(T_STRING, .string = "ColorPrimaries"), CF_CONSTANT(T_STRING, .string = "YCbCrMatrix"),
@@ -218,6 +220,7 @@ CFRelease(CFTypeRef p)
 static CFTypeID CFStringGetTypeID(void) { return T_STRING; }
 static CFTypeID CFNumberGetTypeID(void) { return T_NUMBER; }
 static CFTypeID CFBooleanGetTypeID(void) { return T_BOOLEAN; }
+static CFTypeID CFNullGetTypeID(void) { return T_NULL; }
 static CFTypeID CFDictionaryGetTypeID(void) { return T_DICTIONARY; }
 static CFTypeID CFArrayGetTypeID(void) { return T_ARRAY; }
 static CFTypeID CVPixelBufferPoolGetTypeID(void) { return T_POOL; }
@@ -253,6 +256,32 @@ CFStringCreateWithCString(CFAllocatorRef allocator, const char *s, CFStringEncod
 	(void)allocator;
 	(void)encoding;
 	return string_take(strdup(s));
+}
+
+typedef struct { CFIndex location, length; } CFRange;
+static inline CFRange CFRangeMake(CFIndex loc, CFIndex len) { return (CFRange){ loc, len }; }
+static CFIndex CFStringGetLength(CFStringRef s) { return counted_object(s) && s->type == T_STRING ? (CFIndex)strlen(s->string) : 0; }
+static CFIndex
+CFStringGetBytes(CFStringRef s, CFRange r, CFStringEncoding encoding, uint8_t loss, Boolean ext, uint8_t *buf, CFIndex max, CFIndex *used)
+{
+	(void)encoding;
+	(void)loss;
+	(void)ext;
+	if (!counted_object(s) || s->type != T_STRING || buf == NULL || max <= 0) {
+		if (used != NULL) *used = 0;
+		return 0;
+	}
+	CFIndex n = (CFIndex)strlen(s->string);
+	if (r.location < 0 || r.location >= n) {
+		if (used != NULL) *used = 0;
+		return 0;
+	}
+	CFIndex len = r.length;
+	if (r.location + len > n) len = n - r.location;
+	if (len > max) len = max;
+	memcpy(buf, s->string + r.location, (size_t)len);
+	if (used != NULL) *used = len;
+	return len;
 }
 
 static Boolean

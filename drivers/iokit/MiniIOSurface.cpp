@@ -1025,7 +1025,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 				return NULL;
 			}
 			memcpy(s->snapshot->getBytesNoCopy(), s->kpixels, alloc);
-			s->snapshotSeed = s->shared()->seed;
+			s->snapshotSeed = s->cpuSeed;
 		}
 	}
 
@@ -1075,6 +1075,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	struct minisurf_shared * sh = s->shared();
 	sh->registryID = 0x100000000ULL + sid;
 	sh->seed = 1;
+	s->cpuSeed = 1;
 	sh->valuesSeed = 1;
 	/*
 	 * The ten-bit FourCCs without alpha ('w30r': two bits of padding, not alpha) made BGRA above: whoever made the surface
@@ -1400,7 +1401,7 @@ bool
 MiniIOSurface::refreshSnapshot(void)
 {
 	IOLockLock(snapshotLock);
-	uint32_t seed = shared()->seed;
+	uint32_t seed = cpuSeed;
 	bool changed = writers == 0 && seed != snapshotSeed;
 	if (changed) {
 		memcpy(snapshot->getBytesNoCopy(), kpixels, (size_t) info.allocSize);
@@ -3117,7 +3118,8 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
 					ref->writers--;
 				}
 			}
-			sh->seed++;
+			OSIncrementAtomic((volatile SInt32 *) &sh->seed);
+			s->cpuSeed++;
 			if (s->snapshotLock != NULL) {
 				IOLockUnlock(s->snapshotLock);
 			}
@@ -3145,7 +3147,7 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
 static void
 surfaceSyncWithGPU(MiniIOSurface * s)
 {
-	const uint32_t fence = s->drawn;
+	const uint32_t fence = __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE);
 
 	if (fence == 0 || fence == s->cpuSynced) {
 		return;

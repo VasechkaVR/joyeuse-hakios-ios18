@@ -42,9 +42,11 @@
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
+#include <CoreVideo/CoreVideo.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <math.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
@@ -537,6 +539,201 @@ fusion_scheme(id self, SEL selector)
 }
 
 /*
+ * iOS 18 has no FigCaptureSourceAttributes: CMCapture reads StillImageNoiseReductionAndFusionScheme
+ * (3 on N841: unified bracketing) and monocular portrait/depth/segmentation attributes out of
+ * FigCaptureSourceBackings's sourceInfoDictionaries[i]["Attributes"], and carries the scheme on
+ * FigCaptureBaseStillImageSinkPipelineConfiguration. Clamp the scheme to 2 (GNR) so the still
+ * pipeline never builds a BWUBNode/NRF coordinator that needs imageblock shaders, and strip the
+ * neural depth/segmentation/night-mode attributes so the back camera never builds a <Segmentation Node>
+ * (whose StreamingPersonSegmentationMask output has no upstream ANE format and throws an exception).
+ */
+typedef id (*backings_init_fn)(id, SEL, CFArrayRef, id, id, id);
+static backings_init_fn original_backings_init;
+static int_getter original_base_scheme;
+typedef void (*int_setter)(id, SEL, int);
+static int_setter original_set_base_scheme;
+
+static void
+patch_source_dict(CFMutableDictionaryRef dict, bool *clamped, unsigned *stripped)
+{
+	static const CFStringRef scheme_keys[] = {
+		CFSTR("StillImageNoiseReductionAndFusionScheme"),
+		CFSTR("stillImageNoiseReductionAndFusionScheme"),
+	};
+	static const CFStringRef strip_keys[] = {
+		CFSTR("StillImageDepthDataType"),
+		CFSTR("PortraitEffectsMatteMainImageDownscalingFactor"),
+		CFSTR("SupportedSemanticSegmentationMatteURNs"),
+		CFSTR("VideoZoomFactorsForDepthDataDelivery"),
+		CFSTR("VisionDataDeliverySupported"),
+		CFSTR("VisionDataConfigurationAndRuntimeSupportedKeys"),
+		CFSTR("SmartCameraSupported"),
+		CFSTR("NightMode"),
+	};
+	CFTypeRef val;
+
+	for (size_t i = 0; i < sizeof(scheme_keys) / sizeof(scheme_keys[0]); i++) {
+		int scheme = 0;
+
+		val = CFDictionaryGetValue(dict, scheme_keys[i]);
+		if (val != NULL && CFGetTypeID(val) == CFNumberGetTypeID() &&
+		    CFNumberGetValue((CFNumberRef)val, kCFNumberIntType, &scheme) && scheme > 2) {
+			int two = 2;
+			CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &two);
+
+			CFDictionarySetValue(dict, scheme_keys[i], n);
+			CFRelease(n);
+			*clamped = true;
+		}
+	}
+	for (size_t i = 0; i < sizeof(strip_keys) / sizeof(strip_keys[0]); i++) {
+		if (CFDictionaryContainsKey(dict, strip_keys[i])) {
+			CFDictionaryRemoveValue(dict, strip_keys[i]);
+			(*stripped)++;
+		}
+	}
+	val = CFDictionaryGetValue(dict, CFSTR("Attributes"));
+	if (val != NULL && CFGetTypeID(val) == CFDictionaryGetTypeID()) {
+		CFMutableDictionaryRef attr = CFDictionaryCreateMutableCopy(NULL, 0, (CFDictionaryRef)val);
+
+		if (attr != NULL) {
+			bool sub_clamped = false;
+			unsigned sub_stripped = 0;
+
+			patch_source_dict(attr, &sub_clamped, &sub_stripped);
+			if (sub_clamped || sub_stripped > 0) {
+				CFDictionarySetValue(dict, CFSTR("Attributes"), attr);
+				if (sub_clamped) {
+					*clamped = true;
+				}
+				*stripped += sub_stripped;
+			}
+			CFRelease(attr);
+		}
+	}
+}
+
+static id
+backings_init(id self, SEL selector, CFArrayRef dicts, id common, id hevc, id h264)
+{
+	CFMutableArrayRef patched = NULL;
+	bool clamped = false;
+	unsigned stripped = 0;
+
+	if (dicts != NULL && CFGetTypeID(dicts) == CFArrayGetTypeID()) {
+		CFIndex n = CFArrayGetCount(dicts);
+
+		patched = CFArrayCreateMutable(NULL, n, &kCFTypeArrayCallBacks);
+		for (CFIndex i = 0; i < n; i++) {
+			CFTypeRef item = CFArrayGetValueAtIndex(dicts, i);
+
+			if (item != NULL && CFGetTypeID(item) == CFDictionaryGetTypeID()) {
+				CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, (CFDictionaryRef)item);
+
+				if (copy != NULL) {
+					patch_source_dict(copy, &clamped, &stripped);
+					CFArrayAppendValue(patched, copy);
+					CFRelease(copy);
+					continue;
+				}
+			}
+			CFArrayAppendValue(patched, item);
+		}
+		if (clamped || stripped > 0) {
+			say("darwin: cameracaptured: iOS 18 sourceInfoDictionaries patched (scheme_clamped=%d, depth/neural_stripped=%u)\n",
+			    clamped ? 1 : 0, stripped);
+		}
+	}
+	id ret = original_backings_init(self, selector, patched != NULL ? patched : dicts, common, hevc, h264);
+
+	if (patched != NULL) {
+		CFRelease(patched);
+	}
+	return ret;
+}
+
+static int
+base_fusion_scheme(id self, SEL selector)
+{
+	int asked = original_base_scheme(self, selector);
+
+	return asked > 2 ? 2 : asked;
+}
+
+static void
+set_base_fusion_scheme(id self, SEL selector, int scheme)
+{
+	original_set_base_scheme(self, selector, scheme > 2 ? 2 : scheme);
+}
+
+static BOOL
+return_no(__unused id self, __unused SEL selector)
+{
+	return NO;
+}
+
+static id
+return_nil(__unused id self, __unused SEL selector)
+{
+	return nil;
+}
+
+typedef void (*bool_setter)(id, SEL, BOOL);
+static bool_setter original_set_depth_delivery;
+static bool_setter original_set_portrait_suggest;
+static bool_setter original_set_semantic_style;
+static bool_setter original_set_fg_segmentation;
+static bool_setter original_set_primary_person_seg;
+static bool_setter original_set_secondary_person_seg;
+
+static void
+force_no_depth_delivery(id self, SEL selector, __unused BOOL value)
+{
+	original_set_depth_delivery(self, selector, NO);
+}
+
+static void
+force_no_portrait_suggest(id self, SEL selector, __unused BOOL value)
+{
+	original_set_portrait_suggest(self, selector, NO);
+}
+
+static void
+force_no_semantic_style(id self, SEL selector, __unused BOOL value)
+{
+	original_set_semantic_style(self, selector, NO);
+}
+
+static void
+force_no_fg_segmentation(id self, SEL selector, __unused BOOL value)
+{
+	original_set_fg_segmentation(self, selector, NO);
+}
+
+static void
+force_no_primary_person_seg(id self, SEL selector, __unused BOOL value)
+{
+	original_set_primary_person_seg(self, selector, NO);
+}
+
+static void
+force_no_secondary_person_seg(id self, SEL selector, __unused BOOL value)
+{
+	original_set_secondary_person_seg(self, selector, NO);
+}
+
+static bool
+replace_if_present(const char *class_name, const char *selector, const char *types, IMP with, IMP *original)
+{
+	Class cls = objc_getClass(class_name);
+
+	if (cls == NULL || class_getInstanceMethod(cls, sel_registerName(selector)) == NULL) {
+		return false;
+	}
+	return replace(class_name, selector, types, with, original);
+}
+
+/*
  * N104's formats give their photographs as packed 10-bit buffers ('pf20', "UsesPacked10BitFirmwareStillImage
  * OutputPixelFormat"), which the camera's ISP here does not write (camera_device.c: 420f, 420v, BGRA): the
  * photograph's buffer stayed empty ("StillImage: 4224x2376 pf20 buffers are not for this ISP"). 8-bit stills.
@@ -671,89 +868,639 @@ camera_init(void)
 	}
 	if (replace("FigCaptureSourceAttributes", "stillImageNoiseReductionAndFusionScheme", "i@:", (IMP)fusion_scheme, &was)) {
 		original_scheme = (int_getter)was;
+	} else {
+		if (replace("FigCaptureSourceBackings", "initWithSourceInfoDictionaries:commonSettings:hevcSettings:h264Settings:",
+		    "@@:@@@@", (IMP)backings_init, &was)) {
+			original_backings_init = (backings_init_fn)was;
+		}
+		if (replace("FigCaptureBaseStillImageSinkPipelineConfiguration", "noiseReductionAndFusionScheme", "i@:",
+		    (IMP)base_fusion_scheme, &was)) {
+			original_base_scheme = (int_getter)was;
+		}
+		if (replace("FigCaptureBaseStillImageSinkPipelineConfiguration", "setNoiseReductionAndFusionScheme:", "v@:i",
+		    (IMP)set_base_fusion_scheme, &was)) {
+			original_set_base_scheme = (int_setter)was;
+		}
 	}
 	replace("FigCaptureSourceVideoFormat", "usesPacked10BitFirmwareStillImageOutputPixelFormat", "B@:",
 	    (IMP)no_packed_stills, NULL);
 	replace("FigCaptureSourceVideoFormat", "isHDRSupported", "B@:", (IMP)no_hdr, NULL);
+	replace_if_present("FigCaptureSourceVideoFormat", "isGNRHDRSupported", "B@:", (IMP)no_hdr, NULL);
+	replace_if_present("FigCaptureSourceVideoFormat", "isStillImageDepthSupported", "B@:", (IMP)return_no, NULL);
+	replace_if_present("FigCaptureSourceVideoFormat", "supportedDepthDataFormats", "@@:", (IMP)return_nil, NULL);
+	replace_if_present("FigCaptureSourceVideoFormat", "isSemanticStyleRenderingSupported", "B@:", (IMP)return_no, NULL);
+	replace_if_present("FigCaptureVideoPreviewSinkConfiguration", "depthDataDeliveryEnabled", "B@:", (IMP)return_no, NULL);
+	if (replace_if_present("FigCaptureVideoPreviewSinkConfiguration", "setDepthDataDeliveryEnabled:", "v@:B",
+	    (IMP)force_no_depth_delivery, &was)) {
+		original_set_depth_delivery = (bool_setter)was;
+	}
+	replace_if_present("FigCaptureVideoPreviewSinkConfiguration", "portraitAutoSuggestEnabled", "B@:", (IMP)return_no, NULL);
+	if (replace_if_present("FigCaptureVideoPreviewSinkConfiguration", "setPortraitAutoSuggestEnabled:", "v@:B",
+	    (IMP)force_no_portrait_suggest, &was)) {
+		original_set_portrait_suggest = (bool_setter)was;
+	}
+	replace_if_present("FigCaptureVideoPreviewSinkConfiguration", "semanticStyleRenderingEnabled", "B@:", (IMP)return_no, NULL);
+	if (replace_if_present("FigCaptureVideoPreviewSinkConfiguration", "setSemanticStyleRenderingEnabled:", "v@:B",
+	    (IMP)force_no_semantic_style, &was)) {
+		original_set_semantic_style = (bool_setter)was;
+	}
+	replace_if_present("BWMultiStreamCameraSourceNodeConfiguration", "streamingForegroundSegmentationEnabled", "B@:",
+	    (IMP)return_no, NULL);
+	if (replace_if_present("BWMultiStreamCameraSourceNodeConfiguration", "setStreamingForegroundSegmentationEnabled:", "v@:B",
+	    (IMP)force_no_fg_segmentation, &was)) {
+		original_set_fg_segmentation = (bool_setter)was;
+	}
+	replace_if_present("BWStreamingFilterNode", "primaryStreamingPersonSegmentationEnabled", "B@:", (IMP)return_no, NULL);
+	replace_if_present("BWStreamingFilterNode", "secondaryStreamingPersonSegmentationEnabled", "B@:", (IMP)return_no, NULL);
+	if (replace_if_present("BWStreamingFilterNode", "setPrimaryStreamingPersonSegmentationEnabled:", "v@:B",
+	    (IMP)force_no_primary_person_seg, &was)) {
+		original_set_primary_person_seg = (bool_setter)was;
+	}
+	if (replace_if_present("BWStreamingFilterNode", "setSecondaryStreamingPersonSegmentationEnabled:", "v@:B",
+	    (IMP)force_no_secondary_person_seg, &was)) {
+		original_set_secondary_person_seg = (bool_setter)was;
+	}
 	replace("BWGNRNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)gnr_render, NULL);
 	/*
 	 * The preview stitcher joins the wide camera's preview with the ultra wide's (the frame's outside); there is
 	 * one camera here, and its Core Image kernels (BWPreviewStitcherNodeCoreImageArchive's, compiled anew by
-	 * our Metal compiler) gave pictures of zeros: the preview's frames were displayed (BWImageQueueSinkNode, about
-	 * 8 a second) and every one of them was black, green where the zoom button's glass took its colour. The wide
-	 * camera's buffer is passed on as it is; the Preview Scaler after it makes it the preview's size.
+	 * our Metal compiler) gave pictures of zeros. Replace renderSampleBuffer:forInput: with our own VideoToolbox
+	 * rotator that preserves 1:1 square pixels inside PrimaryCaptureRect of the stitcher's output buffer
+	 * (828x1792 with 828x1104 centered at primaryCaptureRectCenterX for 4:3, black bars outside), so the preview
+	 * is never stretched vertically and supports 4:3 / 16:9 / 1:1 aspect switches cleanly.
 	 */
-	replace("BWPreviewStitcherNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)gnr_render, NULL);
+	preview_path();
 	if (replace("BWNodeOutput", "emitSampleBuffer:", "v@:^{}", (IMP)emit_sample_buffer, &was)) {
 		original_emit = (emit_fn)was;
 	}
 	replace_class_method("BWCoreImageFilterRenderer", "prewarmPortraitFilterVersion:semanticStyleFilters:", "v@:IB",
 	    (IMP)no_prewarm, NULL);
-	preview_path();
 	register_hevc_encoder();
 	say("darwin: cameracaptured: the camera is the kernel's (/dev/darwin-camera)\n");
 }
 
 /*
  * The Preview Scaler (a BWPixelTransferNode of the preview sink, crop mode 1) crops each buffer to the rect in its
- * metadata ("FinalCropRect"), which the preview stitcher wrote NaN (its camera information has no base zoom factor
- * here): the transfer from a NaN rect is -21774 and the preview stays dark. In crop mode 0 the node takes the whole
- * buffer: the preview is the camera's picture as it is, its overscan included, but a picture.
+ * metadata ("FinalCropRect"). With BWPreviewStitcherNode replaced by stitcher_render() below, the stitcher already
+ * emits an upright, aspect-correct 828x1792 buffer with PrimaryCaptureRect letterboxed in place, so the Preview
+ * Scaler only needs crop mode 0 (no FinalCropRect) and 0-degree passthrough.
  */
-typedef void (*crop_mode_fn)(id, SEL, int);
-static crop_mode_fn original_set_crop_mode;
+typedef struct { int32_t width, height; } video_dims;
+typedef struct { double x, y; } point2d;
 
-/*
- * The stitcher, passed by (below), also turned the camera's landscape buffer (4032x3024) into the preview's
- * portrait (828x1792), by the rotation the graph gives it (setRotationDegrees:). Passed by, the Preview Scaler
- * scaled the landscape buffer into the portrait one and wrote only bands of it: the rest of each frame stayed the
- * YCbCr black of an unwritten buffer (logs/054046-run.log, fb_yuv's profile). The rotation is handed to the
- * Preview Scaler instead.
- */
+typedef void (*crop_mode_fn)(id, SEL, int);
 typedef void (*rotation_fn)(id, SEL, int);
+typedef void (*dims_fn)(id, SEL, video_dims);
+typedef void (*double_fn)(id, SEL, double);
+typedef void (*pcr_update_fn)(id, SEL, double, point2d, double, void *, id);
+
+static crop_mode_fn original_set_crop_mode;
 static rotation_fn original_stitcher_rotation;
+static bool_setter original_stitcher_flip_h;
+static bool_setter original_stitcher_flip_v;
+static dims_fn original_stitcher_dims;
+static double_fn original_stitcher_aspect;
+static double_fn original_stitcher_center_x;
+static pcr_update_fn original_stitcher_pcr_update;
+
+static pthread_mutex_t stitcher_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool stitcher_seen;
 static int stitcher_rotation = -1;
+static BOOL stitcher_flip_h;
+static BOOL stitcher_flip_v;
+static int32_t stitcher_out_w, stitcher_out_h;
+static double stitcher_aspect;
+static double stitcher_center_x = 0.5;
 
 static void
 stitcher_set_rotation(id self, SEL sel, int degrees)
 {
+	pthread_mutex_lock(&stitcher_lock);
+	stitcher_seen = true;
 	stitcher_rotation = degrees;
+	pthread_mutex_unlock(&stitcher_lock);
 	original_stitcher_rotation(self, sel, degrees);
+}
+
+static void
+stitcher_set_flip_h(id self, SEL sel, BOOL flip)
+{
+	pthread_mutex_lock(&stitcher_lock);
+	stitcher_flip_h = flip;
+	pthread_mutex_unlock(&stitcher_lock);
+	original_stitcher_flip_h(self, sel, flip);
+}
+
+static void
+stitcher_set_flip_v(id self, SEL sel, BOOL flip)
+{
+	pthread_mutex_lock(&stitcher_lock);
+	stitcher_flip_v = flip;
+	pthread_mutex_unlock(&stitcher_lock);
+	original_stitcher_flip_v(self, sel, flip);
+}
+
+static void
+stitcher_set_dims(id self, SEL sel, video_dims dims)
+{
+	pthread_mutex_lock(&stitcher_lock);
+	stitcher_seen = true;
+	stitcher_out_w = dims.width;
+	stitcher_out_h = dims.height;
+	pthread_mutex_unlock(&stitcher_lock);
+	original_stitcher_dims(self, sel, dims);
+}
+
+static void
+stitcher_set_aspect(id self, SEL sel, double aspect)
+{
+	pthread_mutex_lock(&stitcher_lock);
+	stitcher_aspect = aspect;
+	pthread_mutex_unlock(&stitcher_lock);
+	original_stitcher_aspect(self, sel, aspect);
+}
+
+static void
+stitcher_set_center_x(id self, SEL sel, double cx)
+{
+	pthread_mutex_lock(&stitcher_lock);
+	stitcher_center_x = cx;
+	pthread_mutex_unlock(&stitcher_lock);
+	original_stitcher_center_x(self, sel, cx);
+}
+
+static void
+stitcher_set_pcr(id self, SEL sel, double aspect, point2d center, double pct, void *ref_sbuf, id fence)
+{
+	pthread_mutex_lock(&stitcher_lock);
+	if (aspect > 0.1) {
+		stitcher_aspect = aspect;
+	}
+	if (center.x > 0.01 && center.x < 0.99) {
+		stitcher_center_x = center.x;
+	}
+	pthread_mutex_unlock(&stitcher_lock);
+	original_stitcher_pcr_update(self, sel, aspect, center, pct, ref_sbuf, fence);
+}
+
+/* VideoToolbox rotation session resolved dynamically from VideoToolbox.framework */
+typedef struct { double x, y, w, h; } rect2d;
+
+static struct {
+	bool            loaded;
+	bool            ok;
+	OSStatus        (*create)(CFAllocatorRef, void **);
+	void            (*invalidate)(void *);
+	OSStatus        (*rotate_sub)(void *, CVPixelBufferRef, CVPixelBufferRef, rect2d, rect2d);
+	OSStatus        (*set_prop)(void *, CFStringRef, CFTypeRef);
+	CFStringRef     key_rot, key_fliph, key_flipv, key_zero_fill;
+	CFStringRef     rot_0, rot_90, rot_180, rot_270;
+	CFStringRef     key_meta, key_final_crop;
+	void *          session;
+	int             cur_deg;
+	BOOL            cur_fh, cur_fv;
+	uint32_t        last_sw, last_sh, last_dw, last_dh, last_bw, last_bh, last_dy;
+	int             last_deg;
+	BOOL            last_fh, last_fv;
+} vt_rot = { .cur_deg = -1, .last_deg = -1 };
+
+static bool
+vt_rot_load(void)
+{
+	if (vt_rot.loaded) {
+		return vt_rot.ok;
+	}
+	vt_rot.loaded = true;
+	void *vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_NOW | RTLD_GLOBAL);
+	if (vt == NULL) {
+		return false;
+	}
+	vt_rot.create = dlsym(vt, "VTPixelRotationSessionCreate");
+	vt_rot.invalidate = dlsym(vt, "VTPixelRotationSessionInvalidate");
+	vt_rot.rotate_sub = dlsym(vt, "VTPixelRotationSessionRotateSubImage");
+	vt_rot.set_prop = dlsym(vt, "VTSessionSetProperty");
+	CFStringRef *kr = dlsym(vt, "kVTPixelRotationPropertyKey_Rotation");
+	CFStringRef *kfh = dlsym(vt, "kVTPixelRotationPropertyKey_FlipHorizontalOrientation");
+	CFStringRef *kfv = dlsym(vt, "kVTPixelRotationPropertyKey_FlipVerticalOrientation");
+	CFStringRef *kzf = dlsym(vt, "kVTPixelRotationPropertyKey_ZeroFillData");
+	CFStringRef *r0 = dlsym(vt, "kVTRotation_0");
+	CFStringRef *r90 = dlsym(vt, "kVTRotation_CW90");
+	CFStringRef *r180 = dlsym(vt, "kVTRotation_180");
+	CFStringRef *r270 = dlsym(vt, "kVTRotation_CCW90");
+	CFStringRef *km = dlsym(RTLD_DEFAULT, "kFigCaptureSampleBufferAttachmentKey_MetadataDictionary");
+	CFStringRef *kfcr = dlsym(RTLD_DEFAULT, "kFigCaptureSampleBufferMetadata_FinalCropRect");
+
+	if (!vt_rot.create || !vt_rot.invalidate || !vt_rot.rotate_sub || !vt_rot.set_prop ||
+	    !kr || !kfh || !kfv || !r0 || !r90 || !r180 || !r270) {
+		say("darwin: cameracaptured: VTPixelRotationSessionRotateSubImage symbols missing\n");
+		return false;
+	}
+	vt_rot.key_rot = *kr;
+	vt_rot.key_fliph = *kfh;
+	vt_rot.key_flipv = *kfv;
+	vt_rot.key_zero_fill = kzf ? *kzf : NULL;
+	vt_rot.rot_0 = *r0;
+	vt_rot.rot_90 = *r90;
+	vt_rot.rot_180 = *r180;
+	vt_rot.rot_270 = *r270;
+	vt_rot.key_meta = km ? *km : NULL;
+	vt_rot.key_final_crop = kfcr ? *kfcr : NULL;
+	if (vt_rot.create(NULL, &vt_rot.session) != 0 || vt_rot.session == NULL) {
+		say("darwin: cameracaptured: VTPixelRotationSessionCreate failed\n");
+		return false;
+	}
+	if (vt_rot.key_zero_fill != NULL) {
+		vt_rot.set_prop(vt_rot.session, vt_rot.key_zero_fill, kCFBooleanTrue);
+	}
+	vt_rot.ok = true;
+	return true;
+}
+
+static bool
+dict_double(CFDictionaryRef d, CFStringRef key, double *out)
+{
+	CFTypeRef v = CFDictionaryGetValue(d, key);
+
+	if (v == NULL || CFGetTypeID(v) != CFNumberGetTypeID()) {
+		return false;
+	}
+	double val = 0;
+
+	if (!CFNumberGetValue((CFNumberRef)v, kCFNumberDoubleType, &val) || !isfinite(val)) {
+		return false;
+	}
+	*out = val;
+	return true;
+}
+
+/* Read finite normalized FinalCropRect ({X, Y, Width, Height} in [0, 1]) from sample buffer metadata if valid. */
+static bool
+read_final_crop(CMSampleBufferRef sbuf, double *fx, double *fy, double *fw, double *fh)
+{
+	if (vt_rot.key_meta == NULL || vt_rot.key_final_crop == NULL) {
+		return false;
+	}
+	CFTypeRef meta = CMGetAttachment(sbuf, vt_rot.key_meta, NULL);
+
+	if (meta == NULL || CFGetTypeID(meta) != CFDictionaryGetTypeID()) {
+		return false;
+	}
+	CFTypeRef rect = CFDictionaryGetValue((CFDictionaryRef)meta, vt_rot.key_final_crop);
+
+	if (rect == NULL || CFGetTypeID(rect) != CFDictionaryGetTypeID()) {
+		return false;
+	}
+	double x, y, w, h;
+
+	if (!dict_double((CFDictionaryRef)rect, CFSTR("X"), &x) ||
+	    !dict_double((CFDictionaryRef)rect, CFSTR("Y"), &y) ||
+	    !dict_double((CFDictionaryRef)rect, CFSTR("Width"), &w) ||
+	    !dict_double((CFDictionaryRef)rect, CFSTR("Height"), &h)) {
+		return false;
+	}
+	if (w < 0.02 || h < 0.02 || w > 1.01 || h > 1.01 || x < -0.01 || y < -0.01 || x + w > 1.02 || y + h > 1.02) {
+		return false;
+	}
+	if (x < 0) x = 0;
+	if (y < 0) y = 0;
+	if (x + w > 1.0) w = 1.0 - x;
+	if (y + h > 1.0) h = 1.0 - y;
+	*fx = x; *fy = y; *fw = w; *fh = h;
+	return true;
+}
+
+static void
+copy_color_attachments(CVPixelBufferRef src, CVPixelBufferRef dst)
+{
+	static const CFStringRef *const keys[3] = {
+		&kCVImageBufferYCbCrMatrixKey,
+		&kCVImageBufferColorPrimariesKey,
+		&kCVImageBufferTransferFunctionKey,
+	};
+	for (size_t i = 0; i < 3; i++) {
+		CFTypeRef val = CVBufferGetAttachment(src, *keys[i], NULL);
+		if (val != NULL) {
+			CVBufferSetAttachment(dst, *keys[i], val, kCVAttachmentMode_ShouldPropagate);
+		}
+	}
+}
+
+/* Clear top/bottom border rows once when a fresh pool buffer arrives or aspect box shrinks. */
+static void
+clear_borders_if_needed(CVPixelBufferRef dst, uint32_t dst_w, uint32_t dst_h, uint32_t dst_pf,
+    uint32_t dst_y0, uint32_t box_h, bool force)
+{
+	static uintptr_t cleared[16];
+	static unsigned cleared_n;
+	uintptr_t tag = (uintptr_t)dst ^ ((uintptr_t)dst_y0 << 1) ^ ((uintptr_t)box_h << 17);
+
+	if (force) {
+		cleared_n = 0;
+	} else {
+		for (unsigned i = 0; i < cleared_n; i++) {
+			if (cleared[i] == tag) {
+				return;
+			}
+		}
+	}
+	if (CVPixelBufferLockBaseAddress(dst, 0) == kCVReturnSuccess) {
+		uint8_t *dy = CVPixelBufferGetBaseAddressOfPlane(dst, 0);
+		uint8_t *duv = CVPixelBufferGetBaseAddressOfPlane(dst, 1);
+		size_t dy_stride = CVPixelBufferGetBytesPerRowOfPlane(dst, 0);
+		size_t duv_stride = CVPixelBufferGetBytesPerRowOfPlane(dst, 1);
+		uint8_t y_black = dst_pf == 0x34323076u ? 16 : 0;
+		uint32_t dst_w2 = dst_w & ~1u;
+
+		if (dy && duv) {
+			for (uint32_t r = 0; r < dst_y0; r++) {
+				memset(dy + (size_t)r * dy_stride, y_black, dst_w);
+			}
+			for (uint32_t r = dst_y0 + box_h; r < dst_h; r++) {
+				memset(dy + (size_t)r * dy_stride, y_black, dst_w);
+			}
+			for (uint32_t r = 0; r < dst_y0 / 2; r++) {
+				memset(duv + (size_t)r * duv_stride, 0x80, dst_w2);
+			}
+			for (uint32_t r = (dst_y0 + box_h) / 2; r < dst_h / 2; r++) {
+				memset(duv + (size_t)r * duv_stride, 0x80, dst_w2);
+			}
+		}
+		CVPixelBufferUnlockBaseAddress(dst, 0);
+	}
+	if (cleared_n < 16) {
+		cleared[cleared_n++] = tag;
+	}
+}
+
+static void
+stitcher_render(id self, __unused SEL selector, void *sample_buffer, __unused id input)
+{
+	id output = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("output"));
+
+	if (output == nil || sample_buffer == NULL) {
+		return;
+	}
+	CMSampleBufferRef sbuf = (CMSampleBufferRef)sample_buffer;
+	CVPixelBufferRef src = CMSampleBufferGetImageBuffer(sbuf);
+
+	if (src == NULL || !vt_rot_load()) {
+		((void (*)(id, SEL, void *))objc_msgSend)(output, sel_registerName("emitSampleBuffer:"), sample_buffer);
+		return;
+	}
+	id pool = ((id (*)(id, SEL))objc_msgSend)(output, sel_registerName("livePixelBufferPool"));
+	CVPixelBufferRef dst = pool != nil ? ((CVPixelBufferRef (*)(id, SEL))objc_msgSend)(pool, sel_registerName("newPixelBuffer")) : NULL;
+
+	if (dst == NULL) {
+		static bool warned_pool;
+		if (!warned_pool) {
+			warned_pool = true;
+			say("darwin: cameracaptured: stitcher has no livePixelBufferPool buffer; passing through\n");
+		}
+		((void (*)(id, SEL, void *))objc_msgSend)(output, sel_registerName("emitSampleBuffer:"), sample_buffer);
+		return;
+	}
+
+	uint32_t src_w = (uint32_t)CVPixelBufferGetWidth(src);
+	uint32_t src_h = (uint32_t)CVPixelBufferGetHeight(src);
+	uint32_t dst_w = (uint32_t)CVPixelBufferGetWidth(dst);
+	uint32_t dst_h = (uint32_t)CVPixelBufferGetHeight(dst);
+	uint32_t dst_pf = CVPixelBufferGetPixelFormatType(dst);
+
+#define PF_420F 0x34323066u
+#define PF_420V 0x34323076u
+
+	if (src_w < 2 || src_h < 2 || dst_w < 2 || dst_h < 2 ||
+	    (dst_pf != PF_420F && dst_pf != PF_420V) || CVPixelBufferGetPlaneCount(dst) < 2) {
+		CVPixelBufferRelease(dst);
+		((void (*)(id, SEL, void *))objc_msgSend)(output, sel_registerName("emitSampleBuffer:"), sample_buffer);
+		return;
+	}
+
+	pthread_mutex_lock(&stitcher_lock);
+	int degrees = stitcher_rotation >= 0 ? stitcher_rotation : 90;
+	BOOL fh = stitcher_flip_h;
+	BOOL fv = stitcher_flip_v;
+	double aspect = stitcher_aspect;
+	double center_x = stitcher_center_x;
+	pthread_mutex_unlock(&stitcher_lock);
+
+	/*
+	 * BWPreviewStitcherNode applies horizontal flip in landscape source space before rotating (so front-camera
+	 * selfie preview asks for 270 deg + flipH), whereas VTPixelRotationSession rotates first and then flips
+	 * in portrait output space: flipH_src + rot270 == rot90 + flipH_dst.
+	 */
+	if (fh && (degrees == 90 || degrees == 270)) {
+		degrees = (degrees + 180) % 360;
+	}
+
+	/* Apply CMCapture's normalized FinalCropRect (overscan + smooth zoom remainder) so preview matches still photo. */
+	double sx = 0, sy = 0, sw = (double)src_w, sh = (double)src_h;
+	double fx, fy, fw, fh_r;
+
+	if (read_final_crop(sbuf, &fx, &fy, &fw, &fh_r)) {
+		sx = fx * src_w;
+		sy = fy * src_h;
+		sw = fw * src_w;
+		sh = fh_r * src_h;
+	}
+
+	bool swap_wh = (degrees == 90 || degrees == 270);
+	double rot_w = swap_wh ? sh : sw;
+	double rot_h = swap_wh ? sw : sh;
+	uint32_t dst_w2 = dst_w & ~1u, dst_h2 = dst_h & ~1u;
+	uint32_t box_w, box_h, dst_x0, dst_y0;
+
+	if (dst_h2 > dst_w2) {
+		double a = aspect > 0.2 ? (aspect < 1.0 ? 1.0 / aspect : aspect) : rot_h / rot_w;
+
+		box_w = dst_w2;
+		box_h = ((uint32_t)(box_w * a + 0.5)) & ~1u;
+		if (box_h > dst_h2 || box_h < 2) {
+			box_h = dst_h2;
+		}
+		double cy = (center_x > 0.01 && center_x < 0.99) ? center_x : 0.5;
+		int32_t y0 = (int32_t)(cy * dst_h2 - box_h * 0.5 + 0.5);
+
+		if (y0 < 0) y0 = 0;
+		if ((uint32_t)y0 + box_h > dst_h2) y0 = (int32_t)(dst_h2 - box_h);
+		dst_x0 = 0;
+		dst_y0 = (uint32_t)(y0 & ~1);
+	} else {
+		double a = aspect > 0.2 ? (aspect < 1.0 ? 1.0 / aspect : aspect) : rot_w / rot_h;
+
+		box_h = dst_h2;
+		box_w = ((uint32_t)(box_h * a + 0.5)) & ~1u;
+		if (box_w > dst_w2 || box_w < 2) {
+			box_w = dst_w2;
+		}
+		dst_x0 = ((dst_w2 - box_w) / 2) & ~1u;
+		dst_y0 = 0;
+	}
+
+	/* Center-crop srcRect so rotated src aspect matches box_w:box_h exactly (1:1 square pixels, zero stretch). */
+	double want_rot_ratio = (double)box_w / (double)box_h;
+	double cur_rot_ratio = rot_w / rot_h;
+
+	if (cur_rot_ratio > want_rot_ratio * 1.002) {
+		double new_rot_w = rot_h * want_rot_ratio;
+		double trim = (rot_w - new_rot_w) * 0.5;
+
+		if (swap_wh) {
+			sy += trim;
+			sh = new_rot_w;
+		} else {
+			sx += trim;
+			sw = new_rot_w;
+		}
+	} else if (cur_rot_ratio < want_rot_ratio * 0.998) {
+		double new_rot_h = rot_w / want_rot_ratio;
+		double trim = (rot_h - new_rot_h) * 0.5;
+
+		if (swap_wh) {
+			sx += trim;
+			sw = new_rot_h;
+		} else {
+			sy += trim;
+			sh = new_rot_h;
+		}
+	}
+
+	if (vt_rot.cur_deg != degrees || vt_rot.cur_fh != fh || vt_rot.cur_fv != fv) {
+		CFStringRef rval = degrees == 90 ? vt_rot.rot_90 :
+		    degrees == 180 ? vt_rot.rot_180 :
+		    degrees == 270 ? vt_rot.rot_270 : vt_rot.rot_0;
+		vt_rot.set_prop(vt_rot.session, vt_rot.key_rot, rval);
+		vt_rot.set_prop(vt_rot.session, vt_rot.key_fliph, fh ? kCFBooleanTrue : kCFBooleanFalse);
+		vt_rot.set_prop(vt_rot.session, vt_rot.key_flipv, fv ? kCFBooleanTrue : kCFBooleanFalse);
+		vt_rot.cur_deg = degrees;
+		vt_rot.cur_fh = fh;
+		vt_rot.cur_fv = fv;
+	}
+
+	bool shape_changed = vt_rot.last_sw != src_w || vt_rot.last_sh != src_h || vt_rot.last_dw != dst_w ||
+	    vt_rot.last_dh != dst_h || vt_rot.last_bw != box_w || vt_rot.last_bh != box_h || vt_rot.last_dy != dst_y0 ||
+	    vt_rot.last_deg != degrees || vt_rot.last_fh != fh || vt_rot.last_fv != fv;
+
+	clear_borders_if_needed(dst, dst_w, dst_h, dst_pf, dst_y0, box_h, shape_changed);
+
+	rect2d src_rect = { sx, sy, sw, sh };
+	rect2d dst_rect = { (double)dst_x0, (double)dst_y0, (double)box_w, (double)box_h };
+	OSStatus status = vt_rot.rotate_sub(vt_rot.session, src, dst, src_rect, dst_rect);
+
+	if (status != 0) {
+		static int err_told;
+		if (err_told++ < 5) {
+			say("darwin: cameracaptured: RotateSubImage failed (%d); passing through\n", (int)status);
+		}
+		CVPixelBufferRelease(dst);
+		((void (*)(id, SEL, void *))objc_msgSend)(output, sel_registerName("emitSampleBuffer:"), sample_buffer);
+		return;
+	}
+
+	if (shape_changed) {
+		vt_rot.last_sw = src_w; vt_rot.last_sh = src_h;
+		vt_rot.last_dw = dst_w; vt_rot.last_dh = dst_h;
+		vt_rot.last_bw = box_w; vt_rot.last_bh = box_h; vt_rot.last_dy = dst_y0;
+		vt_rot.last_deg = degrees; vt_rot.last_fh = fh; vt_rot.last_fv = fv;
+		say("darwin: cameracaptured: stitcher(GPU): src %ux%u (crop %.0f,%.0f %.0fx%.0f) -> dst %ux%u box %ux%u at (%u,%u) "
+		    "(rot=%d fh=%d fv=%d aspect=%.4f center=%.4f)\n",
+		    src_w, src_h, sx, sy, sw, sh, dst_w, dst_h, box_w, box_h, dst_x0, dst_y0,
+		    degrees, fh ? 1 : 0, fv ? 1 : 0, aspect, center_x);
+	}
+
+	copy_color_attachments(src, dst);
+	CMVideoFormatDescriptionRef fmt = NULL;
+	CMSampleBufferRef out_sbuf = NULL;
+	CMSampleTimingInfo timing;
+
+	if (CMSampleBufferGetSampleTimingInfo(sbuf, 0, &timing) != 0) {
+		timing.duration = kCMTimeInvalid;
+		timing.presentationTimeStamp = CMSampleBufferGetPresentationTimeStamp(sbuf);
+		timing.decodeTimeStamp = kCMTimeInvalid;
+	}
+	if (CMVideoFormatDescriptionCreateForImageBuffer(NULL, dst, &fmt) == 0 && fmt != NULL &&
+	    CMSampleBufferCreateReadyWithImageBuffer(NULL, dst, fmt, &timing, &out_sbuf) == 0 && out_sbuf != NULL) {
+		CMPropagateAttachments(sbuf, out_sbuf);
+		((void (*)(id, SEL, void *))objc_msgSend)(output, sel_registerName("emitSampleBuffer:"), out_sbuf);
+		CFRelease(out_sbuf);
+	} else {
+		((void (*)(id, SEL, void *))objc_msgSend)(output, sel_registerName("emitSampleBuffer:"), sample_buffer);
+	}
+	if (fmt != NULL) {
+		CFRelease(fmt);
+	}
+	CVPixelBufferRelease(dst);
 }
 
 static void
 set_crop_mode(id self, SEL sel, int mode)
 {
-	static int told;
+	id name_obj = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("name"));
+	const char *name = (name_obj != nil && CFGetTypeID((CFTypeRef)name_obj) == CFStringGetTypeID()) ?
+	    CFStringGetCStringPtr((CFStringRef)name_obj, kCFStringEncodingUTF8) : NULL;
+	char name_buf[96] = "";
 
-	if (mode == 1 && !told) {
-		told = 1;
-		say("darwin: cameracaptured: a pixel transfer's crop mode 1 (the buffer's FinalCropRect) taken as 0\n");
-	}
-	original_set_crop_mode(self, sel, mode == 1 ? 0 : mode);
-	if (mode == 1) {
-		SEL rotate = sel_registerName("setRotationDegrees:");
-		int degrees = stitcher_rotation >= 0 ? stitcher_rotation : 90;
-
-		if (class_respondsToSelector(object_getClass(self), rotate)) {
-			((void (*)(id, SEL, int))objc_msgSend)(self, rotate, degrees);
-			say("darwin: cameracaptured: the Preview Scaler turns the camera's buffer by %d degrees (the stitcher's, which is "
-			    "passed by%s)\n", degrees, stitcher_rotation >= 0 ? "" : "; none given yet: 90");
-		} else {
-			say("darwin: cameracaptured: the Preview Scaler has no setRotationDegrees: the preview stays unturned\n");
+	if (name == NULL && name_obj != nil && CFGetTypeID((CFTypeRef)name_obj) == CFStringGetTypeID()) {
+		if (CFStringGetCString((CFStringRef)name_obj, name_buf, sizeof(name_buf), kCFStringEncodingUTF8)) {
+			name = name_buf;
 		}
 	}
+	bool is_preview_scaler = name != NULL && strcmp(name, "Preview Scaler") == 0;
+
+	if (mode == 1 && is_preview_scaler) {
+		static int told;
+
+		if (!told) {
+			told = 1;
+			say("darwin: cameracaptured: Preview Scaler crop mode 1 (FinalCropRect) taken as 0\n");
+		}
+		original_set_crop_mode(self, sel, 0);
+		/*
+		 * Only apply stitcher rotation on Preview Scaler if BWPreviewStitcherNode is NOT active;
+		 * when stitcher_render() is active it already emits an upright 828x1792 frame.
+		 */
+		if (!stitcher_seen) {
+			SEL rotate = sel_registerName("setRotationDegrees:");
+			int degrees = stitcher_rotation >= 0 ? stitcher_rotation : 90;
+
+			if (class_respondsToSelector(object_getClass(self), rotate)) {
+				((void (*)(id, SEL, int))objc_msgSend)(self, rotate, degrees);
+			}
+		}
+		return;
+	}
+	original_set_crop_mode(self, sel, mode);
 }
 
 static void
 preview_path(void)
 {
-	IMP crop, rotation;
+	IMP crop, rotation, fliph, flipv, dims, aspect, center_x, pcr;
 
 	if (replace("BWPreviewStitcherNode", "setRotationDegrees:", "v@:i", (IMP)stitcher_set_rotation, &rotation)) {
 		original_stitcher_rotation = (rotation_fn)rotation;
 	}
-
+	if (replace_if_present("BWPreviewStitcherNode", "setFlipHorizontal:", "v@:B", (IMP)stitcher_set_flip_h, &fliph)) {
+		original_stitcher_flip_h = (bool_setter)fliph;
+	}
+	if (replace_if_present("BWPreviewStitcherNode", "setFlipVertical:", "v@:B", (IMP)stitcher_set_flip_v, &flipv)) {
+		original_stitcher_flip_v = (bool_setter)flipv;
+	}
+	if (replace_if_present("BWPreviewStitcherNode", "setOutputDimensions:", "v@:{}", (IMP)stitcher_set_dims, &dims)) {
+		original_stitcher_dims = (dims_fn)dims;
+	}
+	if (replace_if_present("BWPreviewStitcherNode", "setPrimaryCameraAspectRatio:", "v@:d", (IMP)stitcher_set_aspect, &aspect)) {
+		original_stitcher_aspect = (double_fn)aspect;
+	}
+	if (replace_if_present("BWPreviewStitcherNode", "setPrimaryCaptureRectCenterX:", "v@:d", (IMP)stitcher_set_center_x, &center_x)) {
+		original_stitcher_center_x = (double_fn)center_x;
+	}
+	if (replace_if_present("BWPreviewStitcherNode",
+	    "setPrimaryCaptureRectAspectRatio:center:trueVideoTransitionPercentComplete:trueVideoTransitionReferenceSampleBuffer:fencePortSendRight:",
+	    "v@:d{}d^{}@", (IMP)stitcher_set_pcr, &pcr)) {
+		original_stitcher_pcr_update = (pcr_update_fn)pcr;
+	}
+	replace("BWPreviewStitcherNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)stitcher_render, NULL);
 	if (replace("BWPixelTransferNode", "setCropMode:", "v@:i", (IMP)set_crop_mode, &crop)) {
 		original_set_crop_mode = (crop_mode_fn)crop;
 	}

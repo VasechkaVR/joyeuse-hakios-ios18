@@ -166,7 +166,9 @@ darwin_drivers_init(void)
 	} else if (CONFIG_TORCH) {
 		darwin_torch_init();  /* boot-arg torch=N: the flashlight */
 	}
-	if (CONFIG_CAMERA_SM7325) {
+	if (CONFIG_CAMERA_SM7325 && darwin_is_miatoll()) {
+		miatoll_camera_init();  /* boot-arg cam=N: SM7125 CamSS + joyeuse sensors */
+	} else if (CONFIG_CAMERA_SM7325) {
 		darwin_camera_init();  /* boot-arg cam=N: the cameras */
 	}
 	if (CONFIG_BT_WCN_UART) {

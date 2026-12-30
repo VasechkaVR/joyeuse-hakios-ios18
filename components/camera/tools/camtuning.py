@@ -40,6 +40,20 @@ GRID = 17 * 13
 
 
 def symbols(data):
+    v14 = b'Parameter Parser V1.4.' in data[:0x60]
+    if v14:
+        et_off, count = struct.unpack_from('<II', data, 0x98)
+        entries = [struct.unpack_from('<3Q', data, et_off + 24 * i) for i in range(count)]
+        table, table_sz = entries[0][1], entries[0][2]
+        pool = entries[1][1]
+        syms, at = {}, table
+        while at + 0x48 <= table + table_sz:
+            sid = struct.unpack_from('<Q', data, at)[0]
+            name = data[at + 8:at + 40].split(b'\0')[0].decode('latin1')
+            _, _, ref, size = struct.unpack_from('<4Q', data, at + 40)
+            syms[sid] = (name, data[pool + ref:pool + ref + size])
+            at += 0x48
+        return syms, True
     count = struct.unpack_from('<I', data, 0xa4)[0]
     entries = [struct.unpack_from('<3I', data, 0xa8 + 12 * i) for i in range(count)]
     table, pool = entries[0][1], entries[1][1]
@@ -50,14 +64,38 @@ def symbols(data):
         _, _, _, ref, size = struct.unpack_from('<5i', data, at + 0x24)
         syms[sid] = (name, data[pool + ref:pool + ref + size])
         at += 0x38
-    return syms
+    return syms, False
 
 
-def module(syms, name, floats):
+def module(syms, name, floats, v14=False):
     """[(lux from, lux to, [(cct from, cct to, values)])] of the module's first tree, without the flash"""
     led = next(v for n, v in syms.values() if n == 'mod_%s_led_idx_data' % name)
-    _, regions, sid = next(e for e in struct.iter_unpack('<3I', led) if e[0] == 0)
+    _, regions, sid = next(e for e in struct.iter_unpack('<3Q' if v14 else '<3I', led) if e[0] == 0)
     out = []
+    if v14:
+        aec = syms[sid][1]
+        aec_stride = len(aec) // regions
+        for i in range(regions):
+            e = aec[aec_stride * i:aec_stride * (i + 1)]
+            lux_from = struct.unpack_from('<f', e, 0)[0]
+            lux_to = struct.unpack_from('<f', e, 8)[0]
+            n, cct_sid = struct.unpack_from('<2Q', e, aec_stride - 16)
+            cct = syms[cct_sid][1]
+            size = len(cct) // n
+            ranges = []
+            for j in range(n):
+                ce = cct[size * j:size * (j + 1)]
+                cct_from = struct.unpack_from('<f', ce, 0)[0]
+                cct_to = struct.unpack_from('<f', ce, 8)[0]
+                if floats == 4 * GRID and size >= 16 + 4 * (GRID + 1) * 4:
+                    vals = ()
+                    for c in range(4):
+                        vals += struct.unpack_from('<%df' % GRID, ce, 16 + c * (GRID + 1) * 4)
+                else:
+                    vals = struct.unpack_from('<%df' % floats, ce, 16)
+                ranges.append((cct_from, cct_to, vals))
+            out.append((lux_from, lux_to, ranges))
+        return out
     for i in range(regions):
         lux_from, lux_to, _, _, n, cct_sid = struct.unpack_from('<4f2I', syms[sid][1], 24 * i)
         cct = syms[cct_sid][1]
@@ -74,12 +112,15 @@ def module(syms, name, floats):
 REFERENCE_CCTS = (10000, 7500, 6500, 5000, 4150, 4000, 3800, 2850, 2300, 1900)
 
 
-def references(syms):
+def references(syms, v14=False):
     """[(R/G, B/G, CCT)] of the AWB's reference lights, or [] where they are not the ten known"""
     v = next((v for n, v in syms.values() if n == 'refPtV1'), None)
     if v is None:
         return []
-    f = struct.unpack('<%df' % (len(v) // 4), v)
+    if v14:
+        f = [struct.unpack_from('<f', v, o)[0] for o in range(0, len(v), 8)]
+    else:
+        f = struct.unpack('<%df' % (len(v) // 4), v)
     points = [(f[i], f[i + 1]) for i in range(6, len(f) - 1, 2) if f[i] > 0 and f[i + 1] > 0]
     if len(points) != len(REFERENCE_CCTS):
         return []
@@ -90,12 +131,13 @@ def main():
     if len(sys.argv) < 3:
         sys.exit(__doc__)
     data = open(sys.argv[1], 'rb').read()
-    if not data.startswith(b'QTI Chromatix Header') or b'Parameter Parser V3.0.1' not in data[:0x60]:
+    if not data.startswith(b'QTI Chromatix Header') or (
+            b'Parameter Parser V3.0.1' not in data[:0x60] and b'Parameter Parser V1.4.' not in data[:0x60]):
         sys.exit('camtuning.py: not a tuning file of the kind known here')
-    syms = symbols(data)
-    ccm = module(syms, 'cc13', 9)
-    lsc = module(syms, 'lsc34', 4 * GRID)
-    refs = references(syms)
+    syms, v14 = symbols(data)
+    ccm = module(syms, 'cc13', 9, v14)
+    lsc = module(syms, 'lsc34', 4 * GRID, v14)
+    refs = references(syms, v14)
 
     for what, tree in (('colour matrix', ccm), ('lens shading', lsc)):
         for lux_from, lux_to, ranges in tree:

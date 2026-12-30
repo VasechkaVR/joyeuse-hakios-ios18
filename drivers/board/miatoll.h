@@ -48,6 +48,8 @@ bool darwin_mpss_soc_serial(uint32_t *serial);  /* the SoC's serial number, from
 void darwin_lx_keep(unsigned long size);        /* the radio's memory in one piece, taken early for a radio brought up later */
 void miatoll_torch_init(void);          /* torch=N: the PM6150L's flash LED: miatoll_torch.c */
 void miatoll_torch_quiesce(void);
+void miatoll_camera_init(void);         /* cam=N: SM7125 CamSS + joyeuse sensors: miatoll_camera.c */
+void miatoll_camera_quiesce(void);
 void miatoll_a618_init(void);           /* a618=N: the Adreno 618, brought up step by step: adreno618.c */
 void miatoll_wled_init(void);           /* backlight=N: the PM6150L's WLED, backlight.c's backend "wled": miatoll_wled.c */
 bool miatoll_wled_set(uint32_t permille, bool on);

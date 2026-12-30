@@ -137,7 +137,8 @@ static CFStringRef port_front;          /* kFigCapturePortType_FrontFacingCamera
  */
 enum {
 	MD_PORT, MD_PTS, MD_EXPOSURE, MD_AGC, MD_ISP_DGAIN, MD_SENSOR_DGAIN, MD_ISO_BASE, MD_FRAME_RATE, MD_LUX, MD_SNR,
-	MD_AF_STATUS, MD_FOCUSING, MD_AE_STABLE, MD_AE_LOCKED, MD_AWB_STABLE, MD_AWB_LOCKED, MD_AF_LOCKED, MD_ZOOM, MD_KEYS
+	MD_AF_STATUS, MD_FOCUSING, MD_AE_STABLE, MD_AE_LOCKED, MD_AWB_STABLE, MD_AWB_LOCKED, MD_AF_LOCKED, MD_AF_STABLE,
+	MD_FOCUS_CMD_ID, MD_MANUAL_FOCUS_CMD_ID, MD_FOCUS_POS, MD_LENS_POS, MD_ZOOM, MD_KEYS
 };
 static const char *const md_names[MD_KEYS] = {
 	"kFigCaptureStreamMetadata_PortType", "kFigCaptureSampleBufferAttachmentKey_OriginalPresentationTimeStamp",
@@ -146,7 +147,9 @@ static const char *const md_names[MD_KEYS] = {
 	"kFigCaptureStreamMetadata_LuxLevel", "kFigCaptureStreamMetadata_NormalizedSNR", "kFigCaptureStreamMetadata_AFStatus",
 	"kFigCaptureStreamMetadata_FocusingMethod", "kFigCaptureStreamMetadata_AEStable", "kFigCaptureStreamMetadata_AELocked",
 	"kFigCaptureStreamMetadata_AWBStable", "kFigCaptureStreamMetadata_AWBLocked", "kFigCaptureStreamMetadata_AFLocked",
-	"kFigCaptureStreamMetadata_ZoomFactor",
+	"kFigCaptureStreamMetadata_AFStable", "kFigCaptureStreamMetadata_FocusNowCommandID",
+	"kFigCaptureStreamMetadata_ManualFocusCommandID", "kFigCaptureStreamMetadata_CurrentFocusPosition",
+	"kFigCaptureStreamMetadata_LogicalFocusLensPosition", "kFigCaptureStreamMetadata_ZoomFactor",
 };
 static CFStringRef md_key[MD_KEYS];
 static CFStringRef md_attachment;       /* kFigCaptureSampleBufferAttachmentKey_MetadataDictionary */
@@ -200,7 +203,13 @@ say_value(const char *what, CFStringRef key, CFTypeRef value)
 	if (value != NULL) {
 		CFStringRef d = CFCopyDescription(value);
 
-		CFStringGetCString(d, text, sizeof(text), kCFStringEncodingUTF8);
+		if (!CFStringGetCString(d, text, sizeof(text), kCFStringEncodingUTF8)) {
+			CFIndex used = 0;
+
+			CFStringGetBytes(d, CFRangeMake(0, CFStringGetLength(d)), kCFStringEncodingUTF8, '?', false,
+			    (uint8_t *)text, (CFIndex)sizeof(text) - 4, &used);
+			memcpy(text + used, "...", 4);
+		}
 		CFRelease(d);
 		for (char *c = text; *c; c++) {
 			*c = *c == '\n' ? ' ' : *c;
@@ -279,7 +288,7 @@ struct prop {
 
 static const struct prop stream_props[] = {
 	{ "PortType", "String", "ReadOnly" }, { "UniqueID", "String", "ReadOnly" }, { "NonLocalizedName", "String", "ReadOnly" },
-#ifdef DARWIN_IOS27
+#if defined(DARWIN_IOS27) || defined(DARWIN_IOS18_N841)
 	{ "ModuleInfo", "Collection", "ReadOnly" },             /* (cameras[].module_sensor_id) */
 #endif
 	{ "SupportedFormatsArray", "Collection", "ReadOnly" }, { "FocalLength", "Number", "ReadOnly" },
@@ -366,7 +375,7 @@ output_info(int width, int height)
 }
 
 static CFDictionaryRef
-format(const struct fmt *spec, bool binned, double fov)
+format(const struct fmt *spec, bool binned, double fov, int af_system)
 {
 	CFMutableDictionaryRef f = (CFMutableDictionaryRef)new_dict(), outputs = (CFMutableDictionaryRef)new_dict();
 	CMVideoFormatDescriptionRef fd = NULL;
@@ -417,6 +426,9 @@ format(const struct fmt *spec, bool binned, double fov)
 	if (spec->fes_width) {
 		put(f, "FrontEndScalerOutputWidth", number_i(spec->fes_width));
 		put(f, "FrontEndScalerOutputHeight", number_i(spec->fes_height));
+	}
+	if (af_system != 0) {
+		put(f, "AutoFocusSystem", number_i(af_system));
 	}
 
 	put(outputs, "PrimaryScaler", output_info(scaler_width, scaler_height));
@@ -480,8 +492,22 @@ static const struct camera {
 	 * (28.11). 0: 1.
 	 */
 	double          base_zoom;
+	int             af_system;
 } cameras[2] = {
-#ifdef DARWIN_IOS27
+#ifdef DARWIN_IOS18_N841
+	/*
+	 * iOS/iPadOS 18 with iPhone XR (iPhone11,8 / N841AP) identity: formats and DefaultSensorIDs from
+	 * CMCapture.framework/N841/{AVCaptureSession,CameraSetup}.plist. Single back wide camera (base_zoom 1.0).
+	 * Both Photo and its FES companion format advertise 4:3 crop dimensions (4032x3024 back, 3088x2316 front)
+	 * so StillImage captures true 4:3 photos instead of 16:9 when Camera.app selects the FES companion format.
+	 */
+	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.25, 1.8, 1.4, 68.0,
+	  { { 4224, 3168, 60, true, 0, 0, 4032, 3024 }, { 4224, 3168, 30, true, 2464, 1848, 4032, 3024 },
+	    { 4224, 2376, 60, false, 0, 0, 4224, 2376 } }, 0x0403, 1.0, 2 },
+	{ true, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.87, 2.2, 1.0, 70.0,
+	  { { 3392, 2320, 30, true, 0, 0, 3392, 2316 }, { 3392, 2320, 30, true, 2544, 1740, 3392, 2316 },
+	    { 3392, 1908, 60, false, 2112, 1188, 3392, 1908 } }, 0x0414, 1.0, 0 },
+#elif defined(DARWIN_IOS27)
 	/*
 	 * Darwin 26/27: the identity is an iPhone 11 (iPhone12,1), so the formats are N104's, from
 	 * CMCapture.framework/N104/AVCaptureSession.plist: "Photo", "Video-FullSensor-FES-30" (1080p and 720p at
@@ -489,15 +515,15 @@ static const struct camera {
 	 */
 	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.25, 1.8, 1.4, 68.0,
 	  { { 4224, 3168, 60, true, 0, 0, 4032, 3024 }, { 4224, 3168, 30, true, 2304, 1728, 4224, 2376 },
-	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 } }, 0x0503, 2.0 },  /* N104's DefaultSensorIDs; the ultra-wide's 0.5x */
+	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 } }, 0x0503, 2.0, 0 },  /* N104's DefaultSensorIDs; the ultra-wide's 0.5x */
 	{ true, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.71, 2.2, 1.0, 70.0,
 	  { { 4032, 3024, 30, true, 0, 0, 4032, 3024 }, { 4032, 3024, 30, true, 2112, 1584, 4032, 2268 },
-	    { 4032, 2272, 30, true, 0, 0, 4032, 2268 } }, 0x0514, 1.0 },
+	    { 4032, 2272, 30, true, 0, 0, 4032, 2268 } }, 0x0514, 1.0, 0 },
 #else
 	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.0, 1.8, 1.22, 65.0,
-	  { { 4032, 3024, 30 }, { 4224, 2376, 60 } } },        /* "Photo", "Video-60" */
+	  { { 4032, 3024, 30 }, { 4224, 2376, 60 } }, 0, 0, 0 },        /* "Photo", "Video-60" */
 	{ true, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.87, 2.2, 1.0, 70.0,
-	  { { 3088, 2320, 30 }, { 3840, 2160, 30 } } },        /* "Photo", "Video-30" */
+	  { { 3088, 2320, 30 }, { 3840, 2160, 30 } }, 0, 0, 0 },        /* "Photo", "Video-30" */
 #endif
 };
 
@@ -521,8 +547,21 @@ struct stream {
 	float           zoom_asked;     /* ...and the ZoomFactor itself, in the graph's units (cameras[].base_zoom) */
 	const struct camera *camera;
 	CFStringRef     port;
-	bool            af_now;         /* a focus asked for (AutoFocusNow and the like): a search at the next frame */
-	bool            af_locked;      /* LockAFNow: no search but one asked for */
+	bool            af_now;         /* a focus asked for (AutoFocusNow / FocusNow): a full sweep at the next frame */
+	bool            af_locked;      /* LockAFNow or FocusNow LockAfterFocus: no automatic climb while locked */
+	bool            af_lock_after;  /* FocusNow requested LockAfterFocus=1 once the sweep finishes */
+	uint32_t        af_lock_ms;     /* FocusNow LockTimeout (ms; 0 = indefinite) */
+	uint64_t        af_lock_until;  /* monotonic ns when temporary tap-lock expires (0 = no expiry) */
+	int             af_status;      /* kFigCaptureStreamMetadata_AFStatus: 0 idle, 2 scanning, 4 focused */
+	int             af_method;      /* kFigCaptureStreamMetadata_FocusingMethod: 0 none, 1 contrast */
+	bool            af_stable;      /* kFigCaptureStreamMetadata_AFStable */
+	uint32_t        af_pos;         /* current actuator DAC position */
+	int             af_cmd_pending; /* CommandID from FocusNow awaiting execution */
+	int             af_cmd_active;  /* CommandID of the focus scan currently running or finished */
+	bool            mf_now;         /* ManualFocusNow requested */
+	float           mf_pos;         /* ManualFocusNow LensPosition (0..1) */
+	int             mf_cmd_pending; /* CommandID from ManualFocusNow */
+	int             mf_cmd_done;    /* CommandID reported in ManualFocusCommandID */
 	float           af_window[4];   /* AFWindowParams: where to focus, as fractions of the frame (x0, y0, x1, y1) */
 	struct output   out[OUTPUTS];
 	pthread_mutex_t lock;
@@ -714,29 +753,65 @@ dict_number(CFDictionaryRef d, const char *name, double otherwise)
 	return n;
 }
 
-/* AFWindowParams: the first window, as fractions of the frame; none (or not one) is the middle */
+/*
+ * AFWindowParams: union (bounding box) of all windows in the array (iOS 18's AutoFocusModeMatrix sends a 5x3
+ * grid of 15 sub-windows around the tap point, while AutoFocusModeWeightedSum sends a single window), as
+ * fractions of the frame; none (or empty/invalid) resets to the middle.
+ */
 static void
 af_window(struct stream *s, CFTypeRef value)
 {
-	CFDictionaryRef w = NULL;
-	double x0, y0, width, height;
+	double min_x = 1e9, min_y = 1e9, max_x = -1e9, max_y = -1e9;
+	unsigned found = 0;
 
-	if (value != NULL && CFGetTypeID(value) == CFArrayGetTypeID() && CFArrayGetCount(value) > 0) {
-		w = CFArrayGetValueAtIndex(value, 0);
+	if (value != NULL && CFGetTypeID(value) == CFArrayGetTypeID()) {
+		CFIndex n = CFArrayGetCount(value);
+
+		for (CFIndex i = 0; i < n; i++) {
+			CFTypeRef item = CFArrayGetValueAtIndex(value, i);
+
+			if (item == NULL || CFGetTypeID(item) != CFDictionaryGetTypeID()) {
+				continue;
+			}
+			double w = dict_number((CFDictionaryRef)item, "width", 0);
+			double h = dict_number((CFDictionaryRef)item, "height", 0);
+			double x = dict_number((CFDictionaryRef)item, "hStart", 0);
+			double y = dict_number((CFDictionaryRef)item, "vStart", 0);
+
+			if (w > 0 && h > 0 && !isnan(x) && !isnan(y)) {
+				if (x < min_x) min_x = x;
+				if (y < min_y) min_y = y;
+				if (x + w > max_x) max_x = x + w;
+				if (y + h > max_y) max_y = y + h;
+				found++;
+			}
+		}
+	} else if (value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+		double w = dict_number((CFDictionaryRef)value, "width", 0);
+		double h = dict_number((CFDictionaryRef)value, "height", 0);
+		double x = dict_number((CFDictionaryRef)value, "hStart", 0);
+		double y = dict_number((CFDictionaryRef)value, "vStart", 0);
+
+		if (w > 0 && h > 0 && !isnan(x) && !isnan(y)) {
+			min_x = x;
+			min_y = y;
+			max_x = x + w;
+			max_y = y + h;
+			found = 1;
+		}
 	}
-	if (w == NULL || CFGetTypeID(w) != CFDictionaryGetTypeID() || !((width = dict_number(w, "width", 0)) > 0) ||
-	    !((height = dict_number(w, "height", 0)) > 0)) {
+	if (found == 0 || max_x <= min_x || max_y <= min_y) {
 		s->af_window[0] = s->af_window[1] = 0.3f;
 		s->af_window[2] = s->af_window[3] = 0.7f;
 		return;
 	}
-	x0 = dict_number(w, "hStart", 0) / 1000;
-	y0 = dict_number(w, "vStart", 0) / 1000;
-	/* (at most the whole frame: isp_sharpness() takes fractions of it, and a NaN start is its left or top) */
-	width = width > 1000 ? 1 : width / 1000;
-	height = height > 1000 ? 1 : height / 1000;
-	x0 = isnan(x0) ? 0 : x0;
-	y0 = isnan(y0) ? 0 : y0;
+	double x0 = min_x / 1000.0;
+	double y0 = min_y / 1000.0;
+	double width = (max_x - min_x) / 1000.0;
+	double height = (max_y - min_y) / 1000.0;
+
+	if (width > 1.0) width = 1.0;
+	if (height > 1.0) height = 1.0;
 	/* (at least a tenth of the frame each way, about the middle of what was asked) */
 	if (width < 0.1) {
 		x0 -= (0.1 - width) / 2;
@@ -752,6 +827,8 @@ af_window(struct stream *s, CFTypeRef value)
 	s->af_window[1] = (float)y0;
 	s->af_window[2] = (float)(x0 + width);
 	s->af_window[3] = (float)(y0 + height);
+	say("stream: focus: window (%u rects) -> [%.2f, %.2f]..[%.2f, %.2f]", found,
+	    s->af_window[0], s->af_window[1], s->af_window[2], s->af_window[3]);
 }
 
 static OSStatus
@@ -846,6 +923,9 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 				CFTypeRef h = CFGetTypeID(values[i]) == CFDictionaryGetTypeID() ?
 				    CFDictionaryGetValue(values[i], CFSTR("PixelBufferHandler")) : NULL;
 
+				if (h == kCFNull || (h != NULL && CFGetTypeID(h) == CFNullGetTypeID())) {
+					h = NULL;
+				}
 				if (out->handler != NULL) {
 					CFRelease(out->handler);
 				}
@@ -900,9 +980,44 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			af_window(s, value);
 		} else if (key_is(key, "LockAFNow")) {
 			s->af_locked = true;
+			s->af_lock_until = 0;
+		} else if (key_is(key, "ManualFocusNow")) {
+			if (value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+				double pos = dict_number((CFDictionaryRef)value, "LensPosition", -1);
+				int cmd = (int)dict_number((CFDictionaryRef)value, "CommandID", 0);
+
+				if (pos >= 0 && pos <= 1.0) {
+					s->mf_pos = (float)pos;
+				}
+				if (cmd > 0) {
+					s->mf_cmd_pending = cmd;
+				}
+			}
+			s->af_locked = true;
+			s->af_lock_until = 0;
+			s->mf_now = true;
 		} else if (key_is(key, "AutoFocusNow") || key_is(key, "ContinuousAutoFocusNow") || key_is(key, "FocusNow") ||
 		    key_is(key, "PeakTrackingFocusNow")) {
+			bool lock_after = false;
+			uint32_t lock_ms = 0;
+
+			if (value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+				int cmd = (int)dict_number((CFDictionaryRef)value, "CommandID", 0);
+
+				if (cmd > 0) {
+					s->af_cmd_pending = cmd;
+				}
+				lock_after = dict_number((CFDictionaryRef)value, "LockAfterFocus", 0) != 0;
+				double ms = dict_number((CFDictionaryRef)value, "LockTimeout", 0);
+
+				if (ms > 0) {
+					lock_ms = (uint32_t)ms;
+				}
+			}
+			s->af_lock_after = lock_after;
+			s->af_lock_ms = lock_ms;
 			s->af_locked = false;
+			s->af_lock_until = 0;
 			s->af_now = true;
 		}
 		return 0;
@@ -1076,13 +1191,24 @@ frame_metadata(const struct isp *isp, const struct darwin_camera_frame *f, const
 	md_put(m, MD_FRAME_RATE, number_f(fps));
 	md_put(m, MD_LUX, number_i((int64_t)(lux + 0.5)));
 	md_put(m, MD_SNR, number_f(40 - 10 * log10(total < 1 ? 1 : total)));
-	md_put(m, MD_AF_STATUS, number_i(0));
-	md_put(m, MD_FOCUSING, number_i(0));
+	md_put(m, MD_AF_STATUS, number_i(st_of != NULL ? st_of->af_status : 0));
+	md_put(m, MD_FOCUSING, number_i(st_of != NULL ? st_of->af_method : 0));
 	md_put(m, MD_AE_STABLE, CFRetain(kCFBooleanTrue));
 	md_put(m, MD_AE_LOCKED, CFRetain(kCFBooleanFalse));
 	md_put(m, MD_AWB_STABLE, CFRetain(kCFBooleanTrue));
 	md_put(m, MD_AWB_LOCKED, CFRetain(kCFBooleanFalse));
-	md_put(m, MD_AF_LOCKED, CFRetain(kCFBooleanFalse));
+	md_put(m, MD_AF_LOCKED, CFRetain(st_of != NULL && st_of->af_locked ? kCFBooleanTrue : kCFBooleanFalse));
+	md_put(m, MD_AF_STABLE, CFRetain(st_of == NULL || st_of->af_stable ? kCFBooleanTrue : kCFBooleanFalse));
+	if (st_of != NULL && st_of->af_cmd_active > 0) {
+		md_put(m, MD_FOCUS_CMD_ID, number_i(st_of->af_cmd_active));
+	}
+	if (st_of != NULL && st_of->mf_cmd_done > 0) {
+		md_put(m, MD_MANUAL_FOCUS_CMD_ID, number_i(st_of->mf_cmd_done));
+	}
+	if (st_of != NULL && f->focus != DARWIN_CAMERA_NO_FOCUS) {
+		md_put(m, MD_FOCUS_POS, number_i(st_of->af_pos));
+		md_put(m, MD_LENS_POS, number_f((double)st_of->af_pos / 1023.0));
+	}
 	/*
 	 * The zoom the picture was made with: the source node takes it for what the ISP applied
 	 * (-[BWMultiStreamCameraSourceNode _ispAppliedZoomFactorFromSampleBufferMetadataDictionary:outputIndex:])
@@ -1368,10 +1494,10 @@ colour_temperature(const struct isp *isp)
  * of the curve.
  */
 enum { AF_WATCH, AF_STEADY, AF_CLIMB, AF_SWEEP, AF_FINE_SEARCH, AF_SETTLE };
-#define AF_NEAR         16              /* (off the stop at 0) */
-#define AF_FAR          768             /* (its module file's actuator region goes to 700; near 1023 the PM8008i's LDO5 said over-current) */
-#define AF_STEP         48
-#define AF_FINE         12
+#define AF_NEAR         32              /* (off the stop at 0; infinity end on DW9800) */
+#define AF_FAR          864             /* (joyeuse S5KGW1 DW9800 actuator range goes up to 1023; 864 covers macro safely) */
+#define AF_STEP         64
+#define AF_FINE         16
 
 struct af {
 	int             state;
@@ -1389,7 +1515,7 @@ struct af {
 	bool            sweep;          /* ... and the whole travel measured */
 	float           sum_sharpness, sum_level;
 	unsigned        measured;
-	unsigned        tick;           /* (frames while watching: a measurement every 4th) */
+	unsigned        tick;           /* (frames while watching: a measurement every 2nd) */
 };
 
 static void
@@ -1434,13 +1560,19 @@ af_frame(int device, struct af *af, const struct darwin_camera_frame *f, const u
 		return;
 	}
 	/*
-	 * In focus and watching for the scene to change, every 4th frame is enough to see it (an eighth of a second):
-	 * measuring every one took 3.8 ms of each frame on the phone, 28.11. A focus being looked for measures every frame.
+	 * In focus and watching for the scene to change, every 2nd frame is quick (~6 Hz at 12 FPS) and cheap.
+	 * A focus being looked for measures every frame.
 	 */
-	if (af->state == AF_WATCH && !af->now && (++af->tick & 3) != 0) {
+	if (af->state == AF_WATCH && !af->now && (++af->tick & 1) != 0) {
 		return;
 	}
-	sharpness = isp_sharpness(f, raw, window[0], window[1], window[2], window[3], &level);
+	/* Map upright display window into raw sensor coordinates when the sensor is mounted upside-down. */
+	float wx0 = f->upside_down ? 1.0f - window[2] : window[0];
+	float wy0 = f->upside_down ? 1.0f - window[3] : window[1];
+	float wx1 = f->upside_down ? 1.0f - window[0] : window[2];
+	float wy1 = f->upside_down ? 1.0f - window[1] : window[3];
+
+	sharpness = isp_sharpness(f, raw, wx0, wy0, wx1, wy1, &level);
 	af->sum_sharpness += sharpness;
 	af->sum_level += level;
 	if (++af->measured < needed) {
@@ -1452,13 +1584,17 @@ af_frame(int device, struct af *af, const struct darwin_camera_frame *f, const u
 	af->measured = 0;
 	switch (af->state) {
 	case AF_WATCH:
-		if (locked || (af->sharpness > 0 && sharpness > af->sharpness * 0.6f && level > af->level * 0.7f &&
-		    level < af->level * 1.4f)) {
+		if (locked || (af->sharpness > 0 && sharpness > af->sharpness * 0.65f && sharpness < af->sharpness * 1.45f &&
+		    level > af->level * 0.7f && level < af->level * 1.4f)) {
 			af->unlike = 0;
 			return;
 		}
-		if (af->sharpness > 0 && ++af->unlike < 30) {
+		if (af->sharpness > 0 && ++af->unlike < 5) {
 			return;
+		}
+		/* Initial startup focus (sharpness == 0): full sweep to find the true peak across infinity..macro. */
+		if (af->sharpness == 0) {
+			af->sweep = true;
 		}
 		af->state = AF_STEADY;
 		af->steady = 0;
@@ -1466,14 +1602,14 @@ af_frame(int device, struct af *af, const struct darwin_camera_frame *f, const u
 		af->last_level = level;
 		return;
 	case AF_STEADY:
-		if (fabsf(sharpness - af->last_sharpness) < 0.15f * af->last_sharpness && fabsf(level - af->last_level) < 0.1f * af->last_level) {
+		if (fabsf(sharpness - af->last_sharpness) < 0.15f * af->last_sharpness && fabsf(level - af->last_level) < 0.12f * af->last_level) {
 			af->steady++;
 		} else {
 			af->steady = 0;
 		}
 		af->last_sharpness = sharpness;
 		af->last_level = level;
-		if (af->steady < 10 && !af->now) {
+		if (af->steady < 3 && !af->now) {
 			return;
 		}
 		af->now = false;
@@ -1481,6 +1617,7 @@ af_frame(int device, struct af *af, const struct darwin_camera_frame *f, const u
 			af->sweep = false;
 			af->state = AF_SWEEP;
 			af->best_sharpness = -1;
+			af->best = af->at;
 			af->worse = 0;
 			af->steps = 0;
 			af->way = af->at - AF_NEAR < AF_FAR - af->at ? 1 : -1;
@@ -1521,8 +1658,8 @@ af_frame(int device, struct af *af, const struct darwin_camera_frame *f, const u
 			return;
 		}
 		af->state = AF_FINE_SEARCH;
-		af->fine_to = af->best + 2 * AF_FINE > AF_FAR ? AF_FAR : af->best + 2 * AF_FINE;
-		af_go(device, af, af->best > 2 * AF_FINE + AF_NEAR ? af->best - 2 * AF_FINE : AF_NEAR);
+		af->fine_to = af->best + 3 * AF_FINE > AF_FAR ? AF_FAR : af->best + 3 * AF_FINE;
+		af_go(device, af, af->best > 3 * AF_FINE + AF_NEAR ? af->best - 3 * AF_FINE : AF_NEAR);
 		return;
 	}
 	case AF_SWEEP:
@@ -1530,17 +1667,15 @@ af_frame(int device, struct af *af, const struct darwin_camera_frame *f, const u
 		if (sharpness > af->best_sharpness) {
 			af->best = af->at;
 			af->best_sharpness = sharpness;
-			af->worse = 0;
-		} else if (sharpness < af->best_sharpness * 0.85f) {
-			af->worse++;
 		}
-		if (af->worse < 2 && (int)af->at + af->way * AF_STEP >= AF_NEAR && (int)af->at + af->way * AF_STEP <= AF_FAR) {
+		/* Always scan the full travel [AF_NEAR .. AF_FAR] so macro peaks aren't missed by early local bumps. */
+		if ((int)af->at + af->way * AF_STEP >= AF_NEAR && (int)af->at + af->way * AF_STEP <= AF_FAR) {
 			af_go(device, af, (uint32_t)((int)af->at + af->way * AF_STEP));
 			return;
 		}
 		af->state = AF_FINE_SEARCH;
-		af->fine_to = af->best + 2 * AF_FINE > AF_FAR ? AF_FAR : af->best + 2 * AF_FINE;
-		af_go(device, af, af->best > 2 * AF_FINE + AF_NEAR ? af->best - 2 * AF_FINE : AF_NEAR);
+		af->fine_to = af->best + 3 * AF_FINE > AF_FAR ? AF_FAR : af->best + 3 * AF_FINE;
+		af_go(device, af, af->best > 3 * AF_FINE + AF_NEAR ? af->best - 3 * AF_FINE : AF_NEAR);
 		return;
 	case AF_FINE_SEARCH:
 		if (sharpness > af->best_sharpness) {
@@ -1559,7 +1694,7 @@ af_frame(int device, struct af *af, const struct darwin_camera_frame *f, const u
 		af->sharpness = sharpness;
 		af->level = level;
 		af->unlike = 0;
-		say("focus: the lens at %u after %u moves (sharpness %.3f)", af->at, af->steps, sharpness);
+		say("focus: the lens at %u after %u moves (sharpness %.4f)", af->at, af->steps, sharpness);
 		return;
 	}
 }
@@ -1735,17 +1870,66 @@ worker(void *context)
 		if (isp_ae(&isp, f, &st, &c)) {
 			(void)write(device, &c, sizeof(c));
 		}
+		if (s->mf_now) {
+			s->mf_now = false;
+			if (f->focus != DARWIN_CAMERA_NO_FOCUS) {
+				uint32_t pos = AF_NEAR + (uint32_t)(s->mf_pos * (AF_FAR - AF_NEAR) + 0.5f);
+
+				af.state = AF_WATCH;
+				af.now = false;
+				af.sweep = false;
+				af_go(device, &af, pos);
+			}
+			if (s->mf_cmd_pending > 0) {
+				s->mf_cmd_done = s->mf_cmd_pending;
+			}
+		}
 		if (s->af_now) {
 			s->af_now = false;
+			if (s->af_cmd_pending > 0) {
+				s->af_cmd_active = s->af_cmd_pending;
+			}
 			/* (whatever it was doing: at once, from the next frame) */
 			af.state = AF_STEADY;
 			af.now = true;
 			af.sweep = true;
+			af.wait = 0;
+		}
+		if (s->af_locked && s->af_lock_until != 0) {
+			uint64_t now_ns = (uint64_t)((double)mach_absolute_time() * tb.numer / tb.denom);
+
+			if (now_ns >= s->af_lock_until) {
+				s->af_locked = false;
+				s->af_lock_until = 0;
+			}
 		}
 		uint64_t a0 = mach_absolute_time();
+		int prev_af_state = af.state;
 		t_stats += a0 - r1;
 		af_frame(device, &af, f, raw, s->af_window, s->af_locked);
 		t_af += mach_absolute_time() - a0;
+		if (f->focus != DARWIN_CAMERA_NO_FOCUS) {
+			bool scanning = af.state == AF_CLIMB || af.state == AF_SWEEP || af.state == AF_FINE_SEARCH ||
+			    af.state == AF_SETTLE || af.now;
+
+			if (prev_af_state == AF_SETTLE && af.state == AF_WATCH && s->af_lock_after) {
+				s->af_lock_after = false;
+				s->af_locked = true;
+				if (s->af_lock_ms > 0) {
+					uint64_t now_ns = (uint64_t)((double)mach_absolute_time() * tb.numer / tb.denom);
+
+					s->af_lock_until = now_ns + (uint64_t)s->af_lock_ms * 1000000ull;
+				}
+			}
+			s->af_pos = af.at;
+			s->af_status = scanning ? 2 : 4;
+			s->af_method = scanning ? 1 : 0;
+			s->af_stable = !scanning;
+		} else {
+			s->af_status = 0;
+			s->af_method = 0;
+			s->af_stable = true;
+		}
 		s->frames++;
 
 		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, s->port, s);
@@ -2119,7 +2303,7 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 	int n = 0;
 
 	for (; n < FORMATS && camera->formats[n].width != 0; n++) {
-		f[n] = format(&camera->formats[n], false, camera->fov);
+		f[n] = format(&camera->formats[n], false, camera->fov, camera->af_system);
 	}
 	s->formats = CFArrayCreate(NULL, (const void **)f, n, &kCFTypeArrayCallBacks);
 	s->supported = supported(stream_props, sizeof(stream_props) / sizeof(stream_props[0]));

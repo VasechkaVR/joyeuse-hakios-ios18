@@ -1315,12 +1315,71 @@ bool fillKernel(Translation& t, const KernelHome& out, uint32_t highestSampler, 
     k.numUbos = cs->num_ubos;
     k.numSsbos = v->num_ssbos;
     k.ssboUndeclared = 0;
+    k.ssboNullable = 0;
+    // Walk the finalized NIR (after function-constant specialization and DCE) to see which SSBO slots are actually
+    // accessed, written, or null-tested (get_ssbo_size, emitted by air_to_nir for `ptr == nullptr`). Uber-shaders like
+    // VideoToolbox's VTMTSComputeFunction (optional proResRawParameters at [[buffer(4)]]) and MPSImage's lanczos
+    // kernels declare optional read-only device buffers that callers leave unbound when unused.
+    uint32_t ssboAccessed = 0, ssboWritten = 0, ssboSizeTested = 0;
+    bool ssboDynamic = false, ssboDynamicWrite = false;
+    nir_foreach_function_impl(impl, t.nir) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                const nir_intrinsic_instr* in = nir_instr_as_intrinsic(instr);
+                int src = -1;
+                bool isWrite = false, isSize = false;
+                switch (in->intrinsic) {
+                case nir_intrinsic_load_ssbo:
+                case nir_intrinsic_load_ssbo_ir3:
+                case nir_intrinsic_load_uav_ir3:
+                    src = 0;
+                    break;
+                case nir_intrinsic_ssbo_atomic:
+                case nir_intrinsic_ssbo_atomic_ir3:
+                case nir_intrinsic_ssbo_atomic_swap:
+                case nir_intrinsic_ssbo_atomic_swap_ir3:
+                    src = 0;
+                    isWrite = true;
+                    break;
+                case nir_intrinsic_store_ssbo:
+                case nir_intrinsic_store_ssbo_ir3:
+                    src = 1;
+                    isWrite = true;
+                    break;
+                case nir_intrinsic_get_ssbo_size:
+                    src = 0;
+                    isSize = true;
+                    break;
+                default:
+                    break;
+                }
+                if (src < 0) continue;
+                if (nir_src_is_const(in->src[src])) {
+                    uint32_t idx = nir_src_as_uint(in->src[src]);
+                    if (idx < 32) {
+                        if (isSize) ssboSizeTested |= 1u << idx;
+                        else ssboAccessed |= 1u << idx;
+                        if (isWrite) ssboWritten |= 1u << idx;
+                    }
+                } else {
+                    if (!isSize) ssboDynamic = true;
+                    if (isWrite) ssboDynamicWrite = true;
+                }
+            }
+        }
+    }
     for (uint32_t slot = 0; slot < k.numSsbos && slot < 32; slot++) {
         bool declared = false;
         for (unsigned i = 0; i < t.info.num_resources; i++) {
             declared |= t.info.resources[i].kind == AIR_RESOURCE_DEVICE_BUFFER && t.info.resources[i].index == slot;
         }
-        if (!declared) k.ssboUndeclared |= 1u << slot;
+        if ((ssboSizeTested >> slot) & 1u) {
+            k.ssboNullable |= 1u << slot;
+        } else if (!declared || (!ssboDynamic && ((ssboAccessed >> slot) & 1u) == 0) ||
+                   (!ssboDynamicWrite && ((ssboWritten >> slot) & 1u) == 0)) {
+            k.ssboUndeclared |= 1u << slot;
+        }
     }
     k.numIbos = v->num_ibos;
     k.numSamp = numSamp;
@@ -2096,7 +2155,7 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
 }
 
 namespace {
-constexpr uint32_t kKernelCacheMagic = 0x4b434d48;   // "HMCK"
+constexpr uint32_t kKernelCacheMagic = 0x4b434d49;   // "HMCI" (v2: serializes hasGridConstants)
 
 // Deterministic .kernel cache filename keyed on compiler build, kernel ABI layout, AIR bitcode, constants, and stageIn.
 std::string kernelCacheName(const void* bitcode, size_t size, const FunctionConstants& constants, const KernelStageInput* stageIn) {
@@ -2186,6 +2245,7 @@ void kernelCacheSave(const std::string& path, const CompiledKernel& k) {
     w.u32(k.threadgroupBasesUbo);
     w.u32(uint32_t(k.runtimeAddressBindings.size()));
     if (!k.runtimeAddressBindings.empty()) w.raw(k.runtimeAddressBindings.data(), k.runtimeAddressBindings.size() * 4);
+    w.u32(k.hasGridConstants ? 1 : 0);
     w.str(k.name);
     w.str(k.listing);
     const std::string tmp = path + "." + std::to_string(std::hash<std::thread::id>()(std::this_thread::get_id())) + ".tmp";
@@ -2242,6 +2302,7 @@ std::unique_ptr<CompiledKernel> kernelCacheLoad(const std::string& path, bool tr
     k->threadgroupBasesUbo = r.u32();
     k->runtimeAddressBindings.resize(r.count(4));
     if (!k->runtimeAddressBindings.empty()) r.raw(k->runtimeAddressBindings.data(), k->runtimeAddressBindings.size() * 4);
+    k->hasGridConstants = r.u32() != 0;
     k->name = r.str();
     k->listing = r.str();
     if (!r.ok || r.p != r.end) return nullptr;

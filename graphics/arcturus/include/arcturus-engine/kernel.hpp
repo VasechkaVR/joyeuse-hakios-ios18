@@ -177,6 +177,10 @@ struct Kernel {
     // Nothing bound there is no refusal: the dispatch puts its hole descriptor in it. Last, and zero when a fixture
     // written before it leaves it out: every slot the kernel's.
     uint32_t ssboUndeclared = 0;
+    // Of the first numSsbos IBO slots, the ones whose size the kernel queries (get_ssbo_size, which air_to_nir emits
+    // for Metal's `buf == nullptr`): when unbound, the dispatch puts a zero-element descriptor over kTableHoleAt so
+    // resinfo returns 0 and the null check takes the null branch without faulting.
+    uint32_t ssboNullable = 0;
 };
 
 } // namespace arcturus::engine

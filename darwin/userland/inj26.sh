@@ -102,10 +102,14 @@ $DYN -dynamiclib -install_name /darwin/lib/libdarwin-bluetool.dylib -o "$O/libda
 # placed round the camera's hole (components/island/inject_island.c)
 $DYN -dynamiclib -install_name /darwin/lib/libdarwin-island.dylib -framework CoreFoundation -lobjc -Wl,-undefined,dynamic_lookup -o "$O/libdarwin-island.dylib" "$RN/../components/island/inject_island.c"
 $DYN -dynamiclib -install_name /darwin/lib/libdarwin-backlight.dylib -framework CoreFoundation -lobjc -o "$O/libdarwin-backlight.dylib" "$RN/../components/brightness/inject_backlight.c"
-# the flashlight and the camera in cameracaptured, iOS 27's camera daemon: the kernel's /dev/darwin-torch and
-# /dev/darwin-camera (components/camera/src/inject_capture.c; the capture device and its picture processor are 16.5's,
-# components/camera/src/camera_device.c and camera_isp.c, with the iPhone 11's formats: DARWIN_IOS27)
-$DYN -O2 -DDARWIN_IOS27 -dynamiclib -install_name /darwin/lib/libdarwin-capture.dylib -framework CoreFoundation \
+# the flashlight and the camera in cameracaptured: the kernel's /dev/darwin-torch and /dev/darwin-camera
+# (components/camera/src/inject_capture.c, camera_device.c, camera_isp.c: N841 formats on iOS/iPadOS 18,
+# N104 formats on iOS 26/27).
+CAPTURE_DEFS=(-DDARWIN_IOS27)
+case "$BUILD-$DARWIN_ARCH" in
+22H352-*|22H390-*) CAPTURE_DEFS=(-DDARWIN_IOS18_N841) ;;
+esac
+$DYN -O2 "${CAPTURE_DEFS[@]}" -dynamiclib -install_name /darwin/lib/libdarwin-capture.dylib -framework CoreFoundation \
 	-framework CoreMedia -framework CoreVideo -framework IOSurface -lobjc -o "$O/libdarwin-capture.dylib" \
 	"$RN/../components/camera/src/inject_capture.c" "$RN/../components/camera/src/camera_device.c" "$RN/../components/camera/src/camera_isp.c"
 # locationd's Mescal signer given up before it waits on fairplayd for good (components/location/inject_locationd.c)

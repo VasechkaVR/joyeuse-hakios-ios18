@@ -71,6 +71,7 @@ extern void darwin_display_quiesce(void);   /* iokit/Kernel/MiniIOMobileFramebuf
 extern void darwin_thermal_quiesce(void);
 extern void darwin_scmi_perf_quiesce(void);
 extern void darwin_camera_quiesce(void);
+extern void miatoll_camera_quiesce(void);
 extern void darwin_mic_quiesce(void);
 extern void darwin_bt_uart_quiesce(void);
 extern void darwin_ufs_quiesce(void);
@@ -681,6 +682,7 @@ loader_return(void)
 	darwin_thermal_quiesce();       /* the processors' groups back at the rows they were found at */
 	darwin_scmi_perf_quiesce();     /* ... and, where the firmware sets them (SCMI), at the levels they were found at */
 	darwin_camera_quiesce();       /* the camera powered down, if it was powered up */
+	miatoll_camera_quiesce();      /* ... miatoll's cameras, if they were powered up */
 	darwin_mic_quiesce();          /* (what the microphones' path did, said again: it happens in the log's middle) */
 	darwin_virtio_net_quiesce();   /* (the emulator's devices reset: they write no more into memory about to be reused) */
 	darwin_virtio_input_quiesce();

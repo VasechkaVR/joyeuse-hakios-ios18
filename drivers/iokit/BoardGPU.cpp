@@ -2122,7 +2122,7 @@ DarwinGPUUserClient::submit(struct msm_gem_submit * request)
 		b->flushed = fFlushes;
 		if (b->surface != NULL) {
 			MiniIOSurface * s = b->surface;
-			uint32_t seed = s->shared()->seed;
+			uint32_t seed = s->cpuSeed;
 
 			/* a snapshot of its maker's memory (MiniIOSurface.h): taken again only when the maker has written the
 			 * surface under a lock since, and then out of the cache; never merely because time has passed, which
@@ -2250,7 +2250,16 @@ DarwinGPUUserClient::submit(struct msm_gem_submit * request)
 			b->fence = request->fence;
 			if (b->surface != NULL && ((flags & (MSM_SUBMIT_BO_WRITE | GPU_SUBMIT_BO_TRACK)) != 0 ||
 			    (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0)) {
-				b->surface->drawn = request->fence;
+				__atomic_store_n(&b->surface->drawn, request->fence, __ATOMIC_RELEASE);
+				/*
+				 * Advance the surface's shared seed on GPU writes so CPU readers and shadow textures
+				 * (e.g. CoreAnimation's YCbCr preview copy in ArcturusEngine) see that the pixels changed
+				 * and call IOSurfaceLock -> surfaceSyncWithGPU before reading.
+				 */
+				if (b->surface->snapshot == NULL && ((flags & MSM_SUBMIT_BO_WRITE) != 0 ||
+				    (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE | GPU_SUBMIT_BO_TRACK)) == 0)) {
+					OSIncrementAtomic((volatile SInt32 *) &b->surface->shared()->seed);
+				}
 			}
 		}
 	}

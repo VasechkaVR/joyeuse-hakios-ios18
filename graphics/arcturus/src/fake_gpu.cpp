@@ -544,7 +544,8 @@ bool FakeGpu::checkIboDescriptors(uint64_t table, uint32_t nibo) {
         uint64_t base = (d[4] & A6XX_TEX_CONST_4_BASE_LO__MASK) |
                         uint64_t(fieldOf(d[5], A6XX_TEX_CONST_5_BASE_HI__MASK, A6XX_TEX_CONST_5_BASE_HI__SHIFT)) << 32;
         uint64_t start = 4ull * fieldOf(d[2], A6XX_TEX_CONST_2_STARTOFFSETTEXELS__MASK, A6XX_TEX_CONST_2_STARTOFFSETTEXELS__SHIFT);
-        if (elements == 0 || at(base + start, 4 * elements) == nullptr) {
+        if ((elements == 0 && at(base + start, 4) == nullptr) ||
+            (elements != 0 && at(base + start, 4 * elements) == nullptr)) {
             fault(text("IBO %llu: %llu elements at %#llx: outside every buffer", i, elements, base + start));
             return false;
         }
